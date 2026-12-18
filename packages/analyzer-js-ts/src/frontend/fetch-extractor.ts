@@ -34,9 +34,15 @@ import {
   findEnclosingFunction,
   isGenericTransportHelperResolved,
   resolveRouteHelperCallsites,
+  discoverFetchWrappers,
+  hasCrossModuleWrapperCallsites,
+  hasSameModuleWrapperCallsites,
+  resolveImportedFetchWrappers,
+  type FetchWrapperDescriptor,
   type ResolvedHelperRoute,
   type RouteHelperResolution
 } from "./route-helper-resolver";
+import { joinClientBaseUrl } from "../project-index/base-url-resolver";
 import {
   analyzeFormData,
   analyzeWrapperCallsites,
@@ -207,6 +213,9 @@ function parseRoutePattern(rawUrl: string): RoutePattern {
 
 interface ExtractedPathResult {
   readonly routeValue: ObservedValue<RoutePattern>;
+  readonly relativePath?: ObservedValue<RoutePattern>;
+  readonly fallbackCandidate?: ObservedValue<RoutePattern>;
+  readonly baseUrlState?: "known" | "resolved" | "inferred" | "dynamic" | "unknown";
   readonly helperResolution?: RouteHelperResolution;
   readonly isGenericTransportHelper?: boolean;
 }
@@ -263,6 +272,9 @@ function extractPath(
     }
     return {
       routeValue: extraction.routeValue,
+      ...(extraction.relativePath ? { relativePath: extraction.relativePath } : {}),
+      ...(extraction.fallbackCandidate ? { fallbackCandidate: extraction.fallbackCandidate } : {}),
+      ...(extraction.baseUrlState ? { baseUrlState: extraction.baseUrlState } : {}),
       helperResolution: extraction.helperResolution
     };
   }
@@ -650,8 +662,9 @@ function extractOptions(
     };
   }
 
-  // Scan properties of object literal
+  // Scan properties and object spreads of RequestInit in source order
   let methodValue: ObservedValue<HttpMethod> | undefined;
+  let methodDynamicFromSpread: SyntaxNode | undefined;
   let bodyShape: ShapeObservation | undefined;
 
   let isMultipartHint = false;
@@ -672,6 +685,41 @@ function extractOptions(
   }
 
   for (const child of optionsNode.namedChildren()) {
+    if (child.kind === "spread_element") {
+      const spreadSpan = mapper.toSourceSpanFromUtf16(
+        child.range.start,
+        child.range.end,
+        documentUri
+      );
+      const spreadEvidence: EvidenceRef = {
+        id: `ev-spread-${child.range.start}`,
+        kind: "literal-syntax",
+        strength: "inferred",
+        source: spreadSpan,
+        description: `Object spread '${child.text()}' may supply or override RequestInit properties`
+      };
+
+      methodValue = {
+        state: "dynamic",
+        expression: child.text(),
+        reason: "Object spread may supply or override HTTP method",
+        evidence: [spreadEvidence]
+      };
+      methodDynamicFromSpread = child;
+
+      if (bodyShape) {
+        bodyShape = {
+          shape: {
+            kind: "unknown",
+            reason: "dynamic-expression"
+          },
+          completeness: "partial",
+          evidence: [spreadEvidence]
+        };
+      }
+      continue;
+    }
+
     if (child.kind !== "pair") {
       continue;
     }
@@ -692,6 +740,7 @@ function extractOptions(
 
     // 1. method property
     if (keyText.toLowerCase() === "method") {
+      methodDynamicFromSpread = undefined;
       if (valNode.kind === "string") {
         const rawMethod = valNode.text().slice(1, -1).toUpperCase();
 
@@ -1245,6 +1294,24 @@ function extractOptions(
     }
   }
 
+  // Emit a method warning only if a trailing dynamic spread remained un-overridden
+  if (methodDynamicFromSpread) {
+    const spreadSpan = mapper.toSourceSpanFromUtf16(
+      methodDynamicFromSpread.range.start,
+      methodDynamicFromSpread.range.end,
+      documentUri
+    );
+    warnings.push({
+      code: "UNSUPPORTED_PATTERN",
+      message: `Dynamic object spread '${methodDynamicFromSpread.text()}' may override HTTP method in fetch options`,
+      source: spreadSpan,
+      analyzerId: "analyzer-js-ts",
+      affectsCompleteness: true,
+      scope: "consumer",
+      targetDimension: "method"
+    });
+  }
+
   // If method property was not present in options object, default to GET
   if (!methodValue) {
     const evidence: EvidenceRef = {
@@ -1271,10 +1338,15 @@ function extractOptions(
 /**
  * Traverses syntax node tree recursively using pre-order depth-first search.
  */
-function walkTree(node: SyntaxNode, visitor: (node: SyntaxNode) => void): void {
-  visitor(node);
+function walkTree(node: SyntaxNode, visitor: (node: SyntaxNode) => void, isRoot = true): void {
+  if (!isRoot && (node.kind === "ERROR" || node.isMissingToken?.())) {
+    return;
+  }
+  if (!isRoot || node.kind !== "ERROR") {
+    visitor(node);
+  }
   for (const child of node.namedChildren()) {
-    walkTree(child, visitor);
+    walkTree(child, visitor, false);
   }
 }
 
@@ -1300,10 +1372,247 @@ export function extractFetchObservations(
   const warnings: AnalysisWarning[] = [];
   const mapper = new PositionMapper(document.text, document.uri);
 
+  const wrapperMapByDoc = resolver?.index
+    ? discoverFetchWrappers(resolver.index, resolver)
+    : undefined;
+  const docWrappers = wrapperMapByDoc?.get(document.uri) ?? [];
+  const importedWrappers = resolver?.index
+    ? resolveImportedFetchWrappers(document.uri, resolver.index, resolver)
+    : new Map<string, FetchWrapperDescriptor>();
+  // Bind locally defined wrappers so same-module callsites resolve against the same metadata.
+  const wrapperLookup = new Map<string, FetchWrapperDescriptor>(importedWrappers);
+  for (const wrapper of docWrappers) {
+    wrapperLookup.set(wrapper.fnName, wrapper);
+  }
+
+  // Track nodes belonging to resolved wrapper callsites so we do not double-process
+  const suppressedWrapperFetchStarts = new Set<number>();
+  if (resolver?.index && docWrappers.length > 0) {
+    for (const wrapper of docWrappers) {
+      if (
+        hasCrossModuleWrapperCallsites(wrapper, resolver.index) ||
+        hasSameModuleWrapperCallsites(wrapper, resolver.index)
+      ) {
+        suppressedWrapperFetchStarts.add(wrapper.fetchCallStart);
+      }
+    }
+  }
+
   walkTree(parsed.root, (node) => {
     signal?.throwIfAborted();
 
-    if (!isFetchCall(node)) {
+    // Check 1-hop Fetch wrapper callsites (imported wrappers or local wrappers called in their defining module)
+    if (node.kind === "call_expression" && !node.containsSyntaxError?.() && wrapperLookup.size > 0) {
+      const fnNode = node.childForField("function") ?? node.namedChildren()[0];
+      if (fnNode?.kind === "identifier" && wrapperLookup.has(fnNode.text())) {
+        const wrapper = wrapperLookup.get(fnNode.text())!;
+        const isLocalWrapper = wrapper.documentUri === document.uri;
+        const isInsideWrapperDefinition =
+          isLocalWrapper &&
+          node.range.start >= wrapper.definitionSpan.range.start &&
+          node.range.end <= wrapper.definitionSpan.range.end;
+        if (isInsideWrapperDefinition) {
+          return;
+        }
+        const callSpan = mapper.toSourceSpanFromUtf16(
+          node.range.start,
+          node.range.end,
+          document.uri
+        );
+        const argsNode = node.childForField("arguments");
+        const args = argsNode ? argsNode.namedChildren() : [];
+
+        if (args.length <= wrapper.pathParamIndex) {
+          warnings.push({
+            code: "UNSUPPORTED_PATTERN",
+            message: `Fetch wrapper call '${wrapper.fnName}()' without required path argument cannot be analyzed`,
+            source: callSpan,
+            analyzerId: "analyzer-js-ts",
+            affectsCompleteness: true,
+            scope: "consumer",
+            targetDimension: "route"
+          });
+          return;
+        }
+
+        const localWarnings: AnalysisWarning[] = [];
+        const pathResult = extractPath(
+          args[wrapper.pathParamIndex],
+          document.uri,
+          mapper,
+          localWarnings,
+          resolver,
+          parsed.root
+        );
+
+        const wrapperEvidence: EvidenceRef = {
+          id: `ev-wrapper-${node.range.start}`,
+          kind: "local-declaration",
+          strength: "resolved",
+          source: wrapper.definitionSpan,
+          description: `Resolved 1-hop Fetch wrapper '${wrapper.fnName}' defined in ${wrapper.documentUri}`
+        };
+
+        let resolvedPath = pathResult.routeValue;
+        let relativePath: ObservedValue<RoutePattern> | undefined;
+        let fallbackCandidate: ObservedValue<RoutePattern> | undefined;
+        const baseUrlState = wrapper.baseUrlState;
+
+        if (baseUrlState === "dynamic" || baseUrlState === "unknown") {
+          const relRaw =
+            pathResult.routeValue.state === "known"
+              ? pathResult.routeValue.value.rawPath
+              : args[wrapper.pathParamIndex].text();
+          if (pathResult.routeValue.state === "known") {
+            relativePath = pathResult.routeValue;
+          }
+          localWarnings.push({
+            code: "DYNAMIC_ROUTE",
+            message:
+              wrapper.baseUrlReason ??
+              `Fetch wrapper '${wrapper.fnName}' uses unresolved base URL '${wrapper.baseUrlExpression ?? "<dynamic>"}'`,
+            source: callSpan,
+            analyzerId: "analyzer-js-ts",
+            affectsCompleteness: true,
+            scope: "consumer",
+            targetDimension: "route",
+            ...(wrapper.baseUrlReasonCode ? { reasonCode: wrapper.baseUrlReasonCode } : {})
+          });
+          resolvedPath = {
+            state: "dynamic",
+            expression: `${wrapper.baseUrlExpression ?? "<baseUrl>"}${relRaw}`,
+            reason:
+              wrapper.baseUrlReason ??
+              `Base URL for Fetch wrapper '${wrapper.fnName}' cannot be statically resolved; relative path preserved separately`,
+            evidence: [
+              ...(pathResult.routeValue.evidence ?? []),
+              wrapperEvidence,
+              ...(wrapper.baseUrlEvidence ?? [])
+            ]
+          };
+        } else if (resolvedPath.state === "known") {
+          const raw = resolvedPath.value.rawPath;
+          const isAbsolute = /^https?:\/\//i.test(raw.trim());
+          if (wrapper.baseUrlPrefix || wrapper.baseUrlEnvExpression || baseUrlState === "inferred") {
+            relativePath = pathResult.routeValue;
+          }
+          const combinedRaw =
+            wrapper.baseUrlPrefix && !isAbsolute
+              ? joinClientBaseUrl(wrapper.baseUrlPrefix, raw)
+              : isAbsolute
+                ? joinClientBaseUrl("", raw)
+                : raw;
+
+          const baseStrength =
+            baseUrlState === "inferred"
+              ? ("inferred" as const)
+              : resolvedPath.strength;
+
+          const composedRoute: ObservedValue<RoutePattern> = {
+            ...resolvedPath,
+            value: combinedRaw === raw ? resolvedPath.value : parseRoutePattern(combinedRaw),
+            strength: baseStrength,
+            evidence: [
+              ...resolvedPath.evidence,
+              wrapperEvidence,
+              ...(wrapper.baseUrlEvidence ?? [])
+            ]
+          };
+
+          if (baseUrlState === "inferred") {
+            const envExpr = wrapper.baseUrlEnvExpression ?? wrapper.baseUrlExpression ?? "runtime environment";
+            localWarnings.push({
+              code: "DYNAMIC_ROUTE",
+              message: `Fetch wrapper '${wrapper.fnName}' uses unverified fallback '${wrapper.baseUrlPrefix ?? ""}' for runtime expression '${envExpr}'${wrapper.baseUrlUncertaintyReason ? ` (${wrapper.baseUrlUncertaintyReason})` : ""}`,
+              source: callSpan,
+              analyzerId: "analyzer-js-ts",
+              affectsCompleteness: true,
+              scope: "consumer",
+              targetDimension: "route",
+              reasonCode: wrapper.baseUrlReasonCode ?? "env-fallback"
+            });
+            fallbackCandidate = composedRoute;
+            resolvedPath = {
+              state: "dynamic",
+              expression: `${envExpr}${raw}`,
+              reason: `Fetch wrapper '${wrapper.fnName}' uses unverified fallback candidate '${wrapper.baseUrlPrefix ?? ""}' for runtime expression '${envExpr}'; effective runtime route cannot be verified`,
+              evidence: composedRoute.evidence
+            };
+          } else {
+            resolvedPath = composedRoute;
+          }
+        }
+
+        const optionsNode =
+          wrapper.optionsParamIndex !== undefined && args.length > wrapper.optionsParamIndex
+            ? args[wrapper.optionsParamIndex]
+            : undefined;
+        const extractedOptions = extractOptions(
+          optionsNode,
+          callSpan,
+          document.uri,
+          mapper,
+          localWarnings,
+          resolver,
+          parsed,
+          document
+        );
+        let method = extractedOptions.method;
+        const request = extractedOptions.request;
+
+        if (wrapper.wrapperFixedMethod) {
+          method = {
+            state: "known",
+            value: wrapper.wrapperFixedMethod,
+            strength: "inferred",
+            evidence: [
+              {
+                id: `ev-method-wrapper-${node.range.start}`,
+                kind: "literal-syntax",
+                strength: "inferred",
+                source: wrapper.definitionSpan,
+                description: `HTTP method '${wrapper.wrapperFixedMethod}' enforced by Fetch wrapper '${wrapper.fnName}'`
+              }
+            ]
+          };
+        }
+
+        warnings.push(...localWarnings);
+
+        observations.push({
+          id: `obs:${document.uri}:${node.range.start}-${node.range.end}`,
+          role: "consumer",
+          languageId: document.languageId,
+          framework: "fetch",
+          extractorId: "fetch-extractor",
+          source: [
+            { ...callSpan, role: "consumer" },
+            { ...wrapper.definitionSpan, role: "consumer-wrapper" }
+          ],
+          snapshot: {
+            uri: document.uri,
+            contentHash: document.contentHash
+          },
+          endpoint: {
+            method,
+            path: resolvedPath,
+            ...(relativePath ? { relativePath } : {}),
+            ...(baseUrlState ? { baseUrlState } : {}),
+            ...(fallbackCandidate ? { fallbackCandidate } : {}),
+            request,
+            responses: []
+          },
+          limitations: localWarnings
+        });
+        return;
+      }
+    }
+
+    if (node.containsSyntaxError?.() || !isFetchCall(node)) {
+      return;
+    }
+
+    if (suppressedWrapperFetchStarts.has(node.range.start)) {
       return;
     }
 
@@ -1427,6 +1736,12 @@ export function extractFetchObservations(
       }
 
       for (const { resRoute, routeRequest } of specializedRoutes) {
+        const obsLimitations = resRoute.warning
+          ? [...effectiveWarnings, resRoute.warning]
+          : effectiveWarnings;
+        if (resRoute.warning) {
+          warnings.push(resRoute.warning);
+        }
         const observationId: ObservationId = `obs:${document.uri}:${resRoute.callNode.range.start}-${resRoute.callNode.range.end}`;
         const observation: ApiObservation = {
           id: observationId,
@@ -1434,7 +1749,10 @@ export function extractFetchObservations(
           languageId: document.languageId,
           framework: "fetch",
           extractorId: "fetch-extractor",
-          source: [resRoute.callSpan, callSpan],
+          source: [
+            { ...resRoute.callSpan, role: "consumer" },
+            { ...callSpan, role: "consumer-helper" }
+          ],
           snapshot: {
             uri: document.uri,
             contentHash: document.contentHash
@@ -1442,10 +1760,13 @@ export function extractFetchObservations(
           endpoint: {
             method,
             path: resRoute.routeValue,
+            ...(resRoute.relativePath ? { relativePath: resRoute.relativePath } : {}),
+            ...(resRoute.baseUrlState ? { baseUrlState: resRoute.baseUrlState } : {}),
+            ...(resRoute.fallbackCandidate ? { fallbackCandidate: resRoute.fallbackCandidate } : {}),
             request: routeRequest,
             responses: []
           },
-          limitations: effectiveWarnings
+          limitations: obsLimitations
         };
         observations.push(observation);
       }
@@ -1454,6 +1775,10 @@ export function extractFetchObservations(
 
     if (helperResolution && helperResolution.status === "mixed") {
       for (const resRoute of helperResolution.resolvedRoutes) {
+        const obsLimitations = resRoute.warning ? [...localWarnings, resRoute.warning] : localWarnings;
+        if (resRoute.warning) {
+          warnings.push(resRoute.warning);
+        }
         const observationId: ObservationId = `obs:${document.uri}:${resRoute.callNode.range.start}-${resRoute.callNode.range.end}`;
         const observation: ApiObservation = {
           id: observationId,
@@ -1461,7 +1786,10 @@ export function extractFetchObservations(
           languageId: document.languageId,
           framework: "fetch",
           extractorId: "fetch-extractor",
-          source: [resRoute.callSpan, callSpan],
+          source: [
+            { ...resRoute.callSpan, role: "consumer" },
+            { ...callSpan, role: "consumer-helper" }
+          ],
           snapshot: {
             uri: document.uri,
             contentHash: document.contentHash
@@ -1469,10 +1797,13 @@ export function extractFetchObservations(
           endpoint: {
             method,
             path: resRoute.routeValue,
+            ...(resRoute.relativePath ? { relativePath: resRoute.relativePath } : {}),
+            ...(resRoute.baseUrlState ? { baseUrlState: resRoute.baseUrlState } : {}),
+            ...(resRoute.fallbackCandidate ? { fallbackCandidate: resRoute.fallbackCandidate } : {}),
             request,
             responses: []
           },
-          limitations: localWarnings
+          limitations: obsLimitations
         };
         observations.push(observation);
       }
@@ -1488,7 +1819,10 @@ export function extractFetchObservations(
           languageId: document.languageId,
           framework: "fetch",
           extractorId: "fetch-extractor",
-          source: [dynCallSpan, callSpan],
+          source: [
+            { ...dynCallSpan, role: "consumer" },
+            { ...callSpan, role: "consumer-helper" }
+          ],
           snapshot: {
             uri: document.uri,
             contentHash: document.contentHash
@@ -1516,7 +1850,7 @@ export function extractFetchObservations(
       languageId: document.languageId,
       framework: "fetch",
       extractorId: "fetch-extractor",
-      source: [callSpan],
+      source: [{ ...callSpan, role: "consumer" }],
       snapshot: {
         uri: document.uri,
         contentHash: document.contentHash
@@ -1524,6 +1858,9 @@ export function extractFetchObservations(
       endpoint: {
         method,
         path,
+        ...(pathResult.relativePath ? { relativePath: pathResult.relativePath } : {}),
+        ...(pathResult.baseUrlState ? { baseUrlState: pathResult.baseUrlState } : {}),
+        ...(pathResult.fallbackCandidate ? { fallbackCandidate: pathResult.fallbackCandidate } : {}),
         request,
         responses: []
       },

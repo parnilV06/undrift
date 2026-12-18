@@ -86,6 +86,12 @@
         "icon": "$(trash)"
       },
       {
+        "command": "undrift.resetBaseline",
+        "title": "UNDRIFT: Reset Baseline Snapshot & Re-scan",
+        "category": "UNDRIFT",
+        "icon": "$(discard)"
+      },
+      {
         "command": "undrift.openFindingLocation",
         "title": "UNDRIFT: Open Finding Location",
         "category": "UNDRIFT"
@@ -133,6 +139,11 @@
           "command": "undrift.resetHistory",
           "when": "view == undrift.findingsView",
           "group": "2_maintenance@2"
+        },
+        {
+          "command": "undrift.resetBaseline",
+          "when": "view == undrift.findingsView",
+          "group": "2_maintenance@3"
         }
       ],
       "view/item/context": [
@@ -189,6 +200,16 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically run an initial drift analysis when a workspace is opened."
+        },
+        "undrift.analysis.includeTests": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include recognized test files (**/tests/**, **/__tests__/**, *.test.*, *.spec.*) in contract analysis. When enabled, test observations are marked separately from production contracts."
+        },
+        "undrift.analysis.viteMode": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit Vite mode used for workspace environment file resolution (for example 'development' or 'production'). Leave empty to derive the mode from package scripts (default: development)."
         }
       }
     }

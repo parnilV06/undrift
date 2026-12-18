@@ -10,5 +10,7 @@ export interface ResolvedUndriftConfig {
   readonly analyzers?: {
     readonly [name: string]: boolean | undefined;
   };
+  /** Optional explicit Vite analysis mode (for example "development" or "production"). */
+  readonly environmentMode?: string;
   readonly [key: string]: unknown;
 }

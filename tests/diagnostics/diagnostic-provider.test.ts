@@ -930,4 +930,42 @@ describe("DriftDiagnosticProvider", () => {
     expect(diagnostics).toHaveLength(1);
     expect(diagnostics[0].message).toBe("Persisted contract drift");
   });
+
+  // 14. Distinguishes test-scope findings cleanly when includeTests is enabled
+  it("prefixes [Test] on diagnostic message when finding sourceScope is 'test'", () => {
+    const testUri = "file:///workspace/tests/api.test.ts";
+    const prodUri = "file:///workspace/src/client.ts";
+
+    const testFinding = createFinding({
+      id: "find-test-1" as Finding["id"],
+      summary: "Method mismatch on /api/v1/publications/:id",
+      sourceLocations: [createSpan(testUri, 1, 0, 1, 10)],
+      sourceScope: "test"
+    });
+    const prodFinding = createFinding({
+      id: "find-prod-1" as Finding["id"],
+      summary: "Method mismatch on /api/v1/publications",
+      sourceLocations: [createSpan(prodUri, 1, 0, 1, 10)],
+      sourceScope: "production"
+    });
+
+    provider.updateDiagnostics({
+      status: "success",
+      workspaceId: "file:///workspace" as WorkspaceId,
+      result: {
+        workspaceId: "file:///workspace" as WorkspaceId,
+        generation: 2,
+        complete: true,
+        findings: [testFinding, prodFinding],
+        warnings: [],
+        statistics: createSampleStatistics(),
+        generatedAt: new Date().toISOString()
+      }
+    });
+
+    const testDiags = provider.getDiagnostics(MockUri.parse(testUri) as unknown as import("vscode").Uri);
+    const prodDiags = provider.getDiagnostics(MockUri.parse(prodUri) as unknown as import("vscode").Uri);
+    expect(testDiags[0].message).toBe("[Test] Method mismatch on /api/v1/publications/:id");
+    expect(prodDiags[0].message).toBe("Method mismatch on /api/v1/publications");
+  });
 });

@@ -3,6 +3,7 @@
 
 import type { ShapeComparatorOptions, ShapeDifference } from "../comparison/shape-comparator";
 import { compareShapes } from "../comparison/shape-comparator";
+import { withLocationRole } from "../domain/evidence";
 import type { AnalysisWarning, Finding, FindingCategory, FindingSeverity } from "../domain/finding";
 import { createFindingId } from "../domain/finding";
 import type { ApiObservation, ResponseShapeObservation } from "../domain/observation";
@@ -315,7 +316,26 @@ export function evaluateShapeRules(input: ShapeRuleEvaluationInput): Finding[] {
       continue;
     }
 
-    const sourceLocations = [...(consumer.source ?? []), ...(provider.source ?? [])];
+    if (
+      consumer.endpoint.baseUrlState === "inferred" ||
+      consumer.endpoint.baseUrlState === "dynamic" ||
+      consumer.endpoint.baseUrlState === "unknown" ||
+      consumer.limitations?.some(
+        (lim) =>
+          lim.affectsCompleteness &&
+          (!lim.targetDimension ||
+            lim.targetDimension === "route" ||
+            lim.targetDimension === "method" ||
+            lim.targetDimension === "all")
+      )
+    ) {
+      continue;
+    }
+
+    const sourceLocations = [
+      ...(consumer.source ?? []).map((s) => withLocationRole(s, "consumer")),
+      ...(provider.source ?? []).map((s) => withLocationRole(s, "provider"))
+    ];
     const limitations = mergeLimitations([
       rel.limitations,
       consumer.limitations,

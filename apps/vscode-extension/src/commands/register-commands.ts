@@ -13,6 +13,7 @@ import type { DriftStatusBar } from "../status";
 import {
   openFindingLocation,
   type FindingsTreeDataProvider,
+  type OverviewViewProvider,
   type ReportPanelManager
 } from "../views";
 import { computeContentHash } from "../workspace";
@@ -35,11 +36,13 @@ export function formatIncompleteScanMessage(
 export interface CommandDependencies {
   coordinator: AnalysisCoordinator;
   reportPanelManager: ReportPanelManager;
+  overviewProvider?: OverviewViewProvider;
   fixService?: FixProposalService;
   fixValidator?: FixStalenessValidator;
   verificationCoordinator?: FixVerificationCoordinator;
   treeProvider?: FindingsTreeDataProvider;
   statusBar?: DriftStatusBar;
+  syncBadge?: (count: number) => void;
   logger?: ExtensionLogger;
   vscodeModule?: typeof vscode;
 }
@@ -262,6 +265,49 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
         void vs.window.showErrorMessage(
           `UNDRIFT: Failed to clear in-memory workspace state cache: ${msg}`
         );
+      }
+    })
+  );
+
+  // 6b. undrift.resetBaseline
+  disposables.push(
+    vs.commands.registerCommand("undrift.resetBaseline", async () => {
+      const wsId = deps.coordinator.getActiveWorkspaceId();
+      if (!wsId) {
+        void vs.window.showInformationMessage(
+          "UNDRIFT: No workspace folder is currently open in VS Code."
+        );
+        return;
+      }
+
+      const choice = await vs.window.showWarningMessage(
+        `Reset saved UNDRIFT baseline snapshot for "${wsId}"? This backs up the prior snapshot (snapshot.backup-*.json), removes stale retained findings and diagnostics from previous complete runs until a new complete scan succeeds, preserves lifecycle history, and immediately triggers a fresh scan.`,
+        { modal: true },
+        "Reset Baseline & Re-scan"
+      );
+
+      if (choice !== "Reset Baseline & Re-scan") {
+        return;
+      }
+
+      try {
+        const { backedUpSnapshotPath } = await deps.coordinator.resetBaselineSnapshot(wsId);
+        deps.reportPanelManager.handleBaselineReset(wsId);
+        deps.treeProvider?.handleBaselineReset(wsId);
+        deps.overviewProvider?.handleBaselineReset(wsId);
+        deps.syncBadge?.(0);
+        deps.statusBar?.setAnalyzing();
+        const backupDetail = backedUpSnapshotPath
+          ? ` Backup saved to ${backedUpSnapshotPath}.`
+          : "";
+        void vs.window.showInformationMessage(
+          `UNDRIFT: Baseline snapshot cleared.${backupDetail} Running fresh workspace scan...`
+        );
+        await deps.coordinator.getScheduler().runImmediateScan();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.logger?.error("Failed to reset baseline snapshot", err);
+        void vs.window.showErrorMessage(`UNDRIFT: Failed to reset baseline snapshot: ${msg}`);
       }
     })
   );

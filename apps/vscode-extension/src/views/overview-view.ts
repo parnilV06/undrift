@@ -18,6 +18,7 @@ import type {
 } from "../activation/coordinator";
 import type { DiagnosticFindingSource } from "../diagnostics";
 import type { ExtensionLogger } from "../logging/output-channel";
+import { filterPresentedFindings } from "../workspace";
 import { openFindingLocation, type VerificationState } from "./findings-tree";
 import { escapeHtml, formatTimestamp } from "./report-panel";
 
@@ -29,8 +30,10 @@ export interface OverviewViewModel {
   readonly workspaceLabel: string;
   readonly status: VerificationState;
   readonly timestamp?: string;
+  readonly lastScanAttemptTimestamp?: string;
   readonly statusMessage?: string;
   readonly findings: readonly DiagnosticFindingSource[];
+  readonly hiddenExcludedTestCount?: number;
   readonly warnings: readonly AnalysisWarning[];
   readonly coverage?: AnalysisCoverageSummary;
 }
@@ -521,7 +524,27 @@ export function renderOverviewHtml(
       <div>Workspace: <strong>${escapeHtml(model.workspaceLabel)}</strong></div>
       ${
         model.timestamp
-          ? `<div>Analyzed: <strong>${escapeHtml(formatTimestamp(model.timestamp))}</strong></div>`
+          ? `<div>${
+              model.status === "analysis-incomplete" ||
+              model.status === "analysis-failed" ||
+              model.status === "analysis-cancelled" ||
+              model.status === "last-known"
+                ? "Last Complete Snapshot"
+                : "Analyzed"
+            }: <strong>${escapeHtml(formatTimestamp(model.timestamp))}</strong></div>`
+          : ""
+      }
+      ${
+        model.lastScanAttemptTimestamp &&
+        (model.status === "analysis-incomplete" ||
+          model.status === "analysis-failed" ||
+          model.status === "analysis-cancelled")
+          ? `<div>Latest Attempt: <strong>${escapeHtml(formatTimestamp(model.lastScanAttemptTimestamp))}</strong></div>`
+          : ""
+      }
+      ${
+        (model.hiddenExcludedTestCount ?? 0) > 0
+          ? `<div>Excluded test findings hidden: <strong>${model.hiddenExcludedTestCount}</strong></div>`
           : ""
       }
     </div>
@@ -843,15 +866,16 @@ export class OverviewViewProvider implements vscode.WebviewViewProvider, vscode.
     const wsLabel = wsId ? (wsId.replace(/\\/g, "/").split("/").pop() ?? wsId) : "Workspace";
 
     let status: VerificationState = "freshly-verified";
-    let findings: readonly DiagnosticFindingSource[] = [];
+    let rawFindings: readonly DiagnosticFindingSource[] = [];
     let warnings: readonly AnalysisWarning[] = [];
     let coverage: AnalysisCoverageSummary | undefined;
     let timestamp = new Date().toISOString();
+    let lastScanAttemptTimestamp: string | undefined;
 
     switch (outcome.status) {
       case "success":
         status = "freshly-verified";
-        findings = outcome.result?.findings ?? [];
+        rawFindings = outcome.result?.findings ?? [];
         warnings = outcome.result?.warnings ?? [];
         coverage = outcome.reconciliation?.currentSnapshot?.coverage;
         timestamp = outcome.result?.generatedAt
@@ -861,17 +885,20 @@ export class OverviewViewProvider implements vscode.WebviewViewProvider, vscode.
 
       case "incomplete":
         status = "analysis-incomplete";
+        lastScanAttemptTimestamp = outcome.result?.generatedAt
+          ? new Date(outcome.result.generatedAt).toISOString()
+          : new Date().toISOString();
         if (wsId) {
           const lastSnap = this.coordinator?.getLastKnownSnapshot(wsId);
           if (lastSnap) {
-            findings = lastSnap.findings;
+            rawFindings = lastSnap.findings;
             warnings = outcome.result?.warnings ?? lastSnap.coverage?.warnings ?? [];
             coverage = outcome.reconciliation?.currentSnapshot?.coverage ?? lastSnap.coverage;
             timestamp = lastSnap.analyzedAt
               ? new Date(lastSnap.analyzedAt).toISOString()
-              : new Date().toISOString();
+              : lastScanAttemptTimestamp;
           } else {
-            findings = outcome.result?.findings ?? [];
+            rawFindings = outcome.result?.findings ?? [];
             warnings = outcome.result?.warnings ?? [];
             coverage = outcome.reconciliation?.currentSnapshot?.coverage;
           }
@@ -880,11 +907,12 @@ export class OverviewViewProvider implements vscode.WebviewViewProvider, vscode.
 
       case "failed":
         status = "analysis-failed";
+        lastScanAttemptTimestamp = new Date().toISOString();
         if (wsId) {
           const lastSnap = this.coordinator?.getLastKnownSnapshot(wsId);
           if (lastSnap) {
             status = "last-known";
-            findings = lastSnap.findings;
+            rawFindings = lastSnap.findings;
             warnings = lastSnap.coverage?.warnings ?? [];
             coverage = lastSnap.coverage;
             timestamp = lastSnap.analyzedAt
@@ -900,19 +928,29 @@ export class OverviewViewProvider implements vscode.WebviewViewProvider, vscode.
 
       case "cancelled":
         status = "analysis-cancelled";
+        lastScanAttemptTimestamp = new Date().toISOString();
         break;
 
       case "superseded":
         return;
     }
 
+    const includeTests =
+      typeof this.coordinator?.isIncludeTestsEnabled === "function"
+        ? this.coordinator.isIncludeTestsEnabled()
+        : false;
+    const filteredFindings = filterPresentedFindings(rawFindings, includeTests);
+    const hiddenExcludedTestCount = Math.max(0, rawFindings.length - filteredFindings.length);
+
     this.currentModel = {
       workspaceId: wsId,
       workspaceLabel: wsLabel,
       status,
       timestamp,
+      lastScanAttemptTimestamp,
       statusMessage: outcome.errorMessage,
-      findings,
+      findings: filteredFindings,
+      hiddenExcludedTestCount,
       warnings,
       coverage
     };
@@ -944,16 +982,49 @@ export class OverviewViewProvider implements vscode.WebviewViewProvider, vscode.
     }
   ): void {
     const wsLabel = wsId.replace(/\\/g, "/").split("/").pop() ?? wsId;
+    const includeTests =
+      typeof this.coordinator?.isIncludeTestsEnabled === "function"
+        ? this.coordinator.isIncludeTestsEnabled()
+        : false;
+    const filteredFindings = filterPresentedFindings(snap.findings, includeTests);
+    const hiddenExcludedTestCount = Math.max(0, snap.findings.length - filteredFindings.length);
+
     this.currentModel = {
       workspaceId: wsId,
       workspaceLabel: wsLabel,
       status: "last-known",
       timestamp: snap.analyzedAt ? new Date(snap.analyzedAt).toISOString() : undefined,
-      findings: snap.findings,
+      findings: filteredFindings,
+      hiddenExcludedTestCount,
       warnings: snap.coverage?.warnings ?? [],
       coverage: snap.coverage
     };
     this.render();
+  }
+
+  public handleBaselineReset(wsId?: WorkspaceId): void {
+    if (this.disposed) return;
+    this.setInitialModel(wsId ?? this.coordinator?.getActiveWorkspaceId(), "no-analysis");
+  }
+
+  public refreshForConfigurationChange(): void {
+    if (this.disposed || !this.coordinator) return;
+    const wsId = this.currentModel?.workspaceId ?? this.coordinator.getActiveWorkspaceId();
+    if (!wsId) return;
+    const lastSnap = this.coordinator.getLastKnownSnapshot(wsId);
+    if (lastSnap && this.currentModel) {
+      const includeTests =
+        typeof this.coordinator.isIncludeTestsEnabled === "function"
+          ? this.coordinator.isIncludeTestsEnabled()
+          : false;
+      const filteredFindings = filterPresentedFindings(lastSnap.findings, includeTests);
+      this.currentModel = {
+        ...this.currentModel,
+        findings: filteredFindings,
+        hiddenExcludedTestCount: Math.max(0, lastSnap.findings.length - filteredFindings.length)
+      };
+      this.render();
+    }
   }
 
   private setInitialModel(wsId: WorkspaceId | undefined, status: VerificationState): void {
@@ -1015,8 +1086,10 @@ export class OverviewViewProvider implements vscode.WebviewViewProvider, vscode.
       workspaceLabel: wsLabel,
       status: "analyzing",
       timestamp: this.currentModel?.timestamp,
+      lastScanAttemptTimestamp: this.currentModel?.lastScanAttemptTimestamp,
       statusMessage: this.currentModel?.statusMessage,
       findings: this.currentModel?.findings ?? [],
+      hiddenExcludedTestCount: this.currentModel?.hiddenExcludedTestCount,
       warnings: this.currentModel?.warnings ?? [],
       coverage: this.currentModel?.coverage
     };

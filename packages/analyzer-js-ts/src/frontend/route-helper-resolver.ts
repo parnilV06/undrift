@@ -5,6 +5,7 @@ import type {
   AnalysisWarning,
   DocumentUri,
   EvidenceRef,
+  HttpMethod,
   ObservedValue,
   RoutePattern,
   SourceSpan,
@@ -14,9 +15,11 @@ import { PositionMapper } from "@undrift/parser-tree-sitter";
 import type { LocalReferenceResolver } from "../project-index/local-reference-resolver";
 import type {
   LocalDeclarationIndex,
+  LocalImportDeclaration,
   LocalVariableDeclaration
 } from "../project-index/local-declaration-index";
 import { matchesModuleSpecifier } from "../shapes/cross-module-flow-resolver";
+import { resolveBaseUrlExpression } from "../project-index/base-url-resolver";
 
 export interface EnclosingParameterInfo {
   readonly name: string;
@@ -56,6 +59,10 @@ export interface RouteHelperCallsitesResult {
 
 export interface ResolvedHelperRoute {
   readonly routeValue: ObservedValue<RoutePattern>;
+  readonly relativePath?: ObservedValue<RoutePattern>;
+  readonly fallbackCandidate?: ObservedValue<RoutePattern>;
+  readonly baseUrlState?: "known" | "resolved" | "inferred" | "dynamic" | "unknown";
+  readonly warning?: AnalysisWarning;
   readonly callNode: SyntaxNode;
   readonly callSpan: SourceSpan;
   readonly staticValue: string;
@@ -332,6 +339,11 @@ export function findEnclosingFunction(
             const pattern = param.childForField("pattern") ?? param.namedChildren()[0];
             if (pattern && pattern.kind === "identifier") {
               paramName = pattern.text();
+            }
+          } else if (param.kind === "assignment_pattern") {
+            const left = param.childForField("left") ?? param.namedChildren()[0];
+            if (left && left.kind === "identifier") {
+              paramName = left.text();
             }
           }
           if (paramName) {
@@ -623,4 +635,472 @@ export function isGenericTransportHelperResolved(
     };
   }
   return { isTransportHelper: false, allResolved: false, resolvedCount: 0, dynamicCount: 0 };
+}
+
+export interface FetchWrapperDescriptor {
+  readonly fnName: string;
+  readonly documentUri: DocumentUri;
+  readonly definitionSpan: SourceSpan;
+  readonly fetchCallStart: number;
+  readonly fetchCallEnd: number;
+  readonly pathParamIndex: number;
+  readonly pathParamName: string;
+  readonly optionsParamIndex?: number;
+  readonly optionsParamName?: string;
+  readonly baseUrlPrefix: string;
+  readonly baseUrlState: "known" | "resolved" | "inferred" | "dynamic" | "unknown";
+  readonly baseUrlReason?: string;
+  readonly baseUrlExpression?: string;
+  readonly baseUrlEnvExpression?: string;
+  readonly baseUrlUncertaintyReason?: string;
+  readonly baseUrlReasonCode?: string;
+  readonly baseUrlEvidence?: readonly EvidenceRef[];
+  readonly wrapperFixedMethod?: HttpMethod;
+  readonly wrapperMethodSpreadRisk?: boolean;
+}
+
+const VALID_WRAPPER_HTTP_METHODS = new Set<string>([
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "OPTIONS",
+  "HEAD"
+]);
+
+const wrapperCache = new WeakMap<
+  object,
+  Map<DocumentUri, readonly FetchWrapperDescriptor[]>
+>();
+
+function isDirectFetchCallNode(node: SyntaxNode): boolean {
+  if (node.kind !== "call_expression") return false;
+  const fnNode = node.childForField("function") ?? node.namedChildren()[0];
+  if (!fnNode) return false;
+  if (fnNode.kind === "identifier" && fnNode.text() === "fetch") return true;
+  if (fnNode.kind === "member_expression") {
+    const obj = fnNode.childForField("object") ?? fnNode.namedChildren()[0];
+    const prop = fnNode.childForField("property") ?? fnNode.namedChildren()[1];
+    return (
+      prop?.text() === "fetch" && (obj?.text() === "window" || obj?.text() === "globalThis")
+    );
+  }
+  return false;
+}
+
+function findLocalConstInitializerInFunction(
+  fnNode: SyntaxNode,
+  varName: string
+): SyntaxNode | undefined {
+  let found: SyntaxNode | undefined;
+  function search(n: SyntaxNode): void {
+    if (found || n.kind === "ERROR" || n.isMissingToken?.()) return;
+    if (n.kind === "lexical_declaration" && n.text().trimStart().startsWith("const ")) {
+      for (const dec of n.namedChildren()) {
+        if (dec.kind === "variable_declarator") {
+          const nameN = dec.childForField("name") ?? dec.namedChildren()[0];
+          const valN = dec.childForField("value") ?? dec.namedChildren()[1];
+          if (nameN?.text() === varName && valN) {
+            found = valN;
+            return;
+          }
+        }
+      }
+    }
+    for (const c of n.namedChildren()) {
+      search(c);
+    }
+  }
+  search(fnNode);
+  return found;
+}
+
+function collectRestOptionAliases(
+  fnNode: SyntaxNode,
+  params: readonly EnclosingParameterInfo[]
+): Map<string, number> {
+  const aliasToParamIndex = new Map<string, number>();
+  for (const p of params) {
+    aliasToParamIndex.set(p.name, p.index);
+  }
+
+  function walkDecls(n: SyntaxNode): void {
+    if (n.kind === "variable_declarator") {
+      const nameNode = n.childForField("name") ?? n.namedChildren()[0];
+      const valNode = n.childForField("value") ?? n.namedChildren()[1];
+      if (nameNode?.kind === "object_pattern" && valNode?.kind === "identifier") {
+        const paramIdx = aliasToParamIndex.get(valNode.text());
+        if (paramIdx !== undefined) {
+          for (const child of nameNode.namedChildren()) {
+            if (child.kind === "rest_pattern") {
+              const ident = child.namedChildren().find((c) => c.kind === "identifier");
+              if (ident) {
+                aliasToParamIndex.set(ident.text(), paramIdx);
+              }
+            }
+          }
+        }
+      }
+    }
+    for (const c of n.namedChildren()) {
+      walkDecls(c);
+    }
+  }
+  walkDecls(fnNode);
+  return aliasToParamIndex;
+}
+
+/**
+ * Discovers exported module-scope functions that act as bounded 1-hop `fetch` wrappers
+ * forwarding a URL/path parameter (and optional options parameter) into `fetch()`.
+ */
+export function discoverFetchWrappers(
+  index: LocalDeclarationIndex,
+  resolver?: LocalReferenceResolver
+): ReadonlyMap<DocumentUri, readonly FetchWrapperDescriptor[]> {
+  const cacheKey: object = resolver ?? index;
+  const cached = wrapperCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const result = new Map<DocumentUri, FetchWrapperDescriptor[]>();
+
+  for (const uri of index.getDocumentUris()) {
+    const parsed = index.getParsedDocument(uri);
+    const doc = index.getDocument(uri);
+    if (!parsed || !doc) continue;
+
+    const mapper = new PositionMapper(doc.text, uri);
+    const descriptors: FetchWrapperDescriptor[] = [];
+
+    function walk(node: SyntaxNode, isRoot = true): void {
+      if (!isRoot && (node.kind === "ERROR" || node.isMissingToken?.())) {
+        return;
+      }
+
+      if (isDirectFetchCallNode(node) && !node.containsSyntaxError?.()) {
+        const enclosingFn = findEnclosingFunction(node, parsed!.root);
+        if (enclosingFn?.isExported && enclosingFn.isModuleScope && enclosingFn.fnName) {
+          const args = node.childForField("arguments")?.namedChildren() ?? [];
+          if (args.length >= 1) {
+            let urlArg = args[0];
+            if (urlArg.kind === "identifier" && !enclosingFn.params.some((p) => p.name === urlArg.text())) {
+              const localTargetInit = findLocalConstInitializerInFunction(enclosingFn.fnNode, urlArg.text());
+              if (localTargetInit) {
+                urlArg = localTargetInit;
+              }
+            }
+            let matchedPathParam: EnclosingParameterInfo | undefined;
+            let baseUrlPrefix = "";
+            let baseUrlState: FetchWrapperDescriptor["baseUrlState"] = "known";
+            let baseUrlReason: string | undefined;
+            let baseUrlExpression: string | undefined;
+            let baseUrlEnvExpression: string | undefined;
+            let baseUrlUncertaintyReason: string | undefined;
+            let baseUrlReasonCode: string | undefined;
+            let baseUrlEvidence: readonly EvidenceRef[] | undefined;
+            let pathSupported = false;
+
+            if (urlArg.kind === "identifier") {
+              matchedPathParam = enclosingFn.params.find((p) => p.name === urlArg.text());
+              if (matchedPathParam) {
+                pathSupported = true;
+                baseUrlState = "known";
+              }
+            } else if (urlArg.kind === "template_string") {
+              const subs = urlArg.namedChildren().filter((c) => c.kind === "template_substitution");
+              if (subs.length === 1) {
+                const subExpr = subs[0].childForField("expression") ?? subs[0].namedChildren()[0];
+                if (subExpr?.kind === "identifier") {
+                  const p = enclosingFn.params.find((pr) => pr.name === subExpr.text());
+                  if (p) {
+                    const rawBefore = urlArg
+                      .text()
+                      .slice(1, subs[0].range.start - urlArg.range.start);
+                    const rawAfter = urlArg
+                      .text()
+                      .slice(subs[0].range.end - urlArg.range.start, -1);
+                    if (!rawAfter || rawAfter.startsWith("?")) {
+                      matchedPathParam = p;
+                      baseUrlPrefix = rawBefore.replace(/\/+$/, "");
+                      baseUrlState = "known";
+                      pathSupported = true;
+                    }
+                  }
+                }
+              } else if (subs.length === 2) {
+                const firstExpr = subs[0].childForField("expression") ?? subs[0].namedChildren()[0];
+                const secondExpr = subs[1].childForField("expression") ?? subs[1].namedChildren()[0];
+                if (firstExpr && secondExpr?.kind === "identifier") {
+                  const p = enclosingFn.params.find((pr) => pr.name === secondExpr.text());
+                  const rawAfter = urlArg
+                    .text()
+                    .slice(subs[1].range.end - urlArg.range.start, -1);
+                  const rawBetween = urlArg
+                    .text()
+                    .slice(subs[0].range.end - urlArg.range.start, subs[1].range.start - urlArg.range.start);
+                  if (p && (!rawAfter || rawAfter.startsWith("?")) && !rawBetween.includes("${")) {
+                    const baseRes = resolveBaseUrlExpression(firstExpr, uri, resolver);
+                    const betweenClean = rawBetween.replace(/\/+$/, "");
+                    matchedPathParam = p;
+                    pathSupported = true;
+
+                    if (baseRes.state === "resolved") {
+                      baseUrlPrefix = (baseRes.prefix + betweenClean).replace(/\/+$/, "");
+                      baseUrlState =
+                        baseRes.strength === "inferred"
+                          ? "inferred"
+                          : baseRes.strength === "direct"
+                            ? "known"
+                            : "resolved";
+                      baseUrlEnvExpression = baseRes.envExpression;
+                      baseUrlUncertaintyReason = baseRes.uncertaintyReason;
+                      baseUrlReasonCode = baseRes.reasonCode;
+                      baseUrlEvidence = baseRes.evidence;
+                    } else {
+                      baseUrlPrefix = "";
+                      baseUrlState = baseRes.state;
+                      baseUrlReason = baseRes.reason;
+                      baseUrlExpression = baseRes.expression;
+                      baseUrlReasonCode = baseRes.reasonCode;
+                      baseUrlEvidence = baseRes.evidence;
+                    }
+                  }
+                }
+              }
+            } else if (urlArg.kind === "binary_expression") {
+              const left = urlArg.childForField("left");
+              const right = urlArg.childForField("right");
+              const op = urlArg.children().find((c) => c.text() === "+");
+              if (op && left && right?.kind === "identifier") {
+                const p = enclosingFn.params.find((pr) => pr.name === right.text());
+                if (p) {
+                  const baseRes = resolveBaseUrlExpression(left, uri, resolver);
+                  matchedPathParam = p;
+                  pathSupported = true;
+                  if (baseRes.state === "resolved") {
+                    baseUrlPrefix = baseRes.prefix;
+                    baseUrlState =
+                      baseRes.strength === "inferred"
+                        ? "inferred"
+                        : baseRes.strength === "direct"
+                          ? "known"
+                          : "resolved";
+                    baseUrlEnvExpression = baseRes.envExpression;
+                    baseUrlUncertaintyReason = baseRes.uncertaintyReason;
+                    baseUrlReasonCode = baseRes.reasonCode;
+                    baseUrlEvidence = baseRes.evidence;
+                  } else {
+                    baseUrlPrefix = "";
+                    baseUrlState = baseRes.state;
+                    baseUrlReason = baseRes.reason;
+                    baseUrlExpression = baseRes.expression;
+                    baseUrlReasonCode = baseRes.reasonCode;
+                    baseUrlEvidence = baseRes.evidence;
+                  }
+                }
+              }
+            }
+
+            if (pathSupported && matchedPathParam) {
+              const optionAliases = collectRestOptionAliases(enclosingFn.fnNode, enclosingFn.params);
+              let optionsParamIndex: number | undefined;
+              let optionsParamName: string | undefined;
+              let wrapperFixedMethod: HttpMethod | undefined;
+              let wrapperMethodSpreadRisk = false;
+
+              if (args.length > 1) {
+                const optArg = args[1];
+                if (optArg.kind === "identifier") {
+                  const idx = optionAliases.get(optArg.text());
+                  if (idx !== undefined && idx !== matchedPathParam.index) {
+                    optionsParamIndex = idx;
+                    optionsParamName = enclosingFn.params[idx]?.name;
+                  }
+                } else if (optArg.kind === "object") {
+                  // Evaluate properties and spreads in source order
+                  for (const child of optArg.namedChildren()) {
+                    if (child.kind === "spread_element") {
+                      const spreadExpr = child.namedChildren()[0];
+                      const spreadIdent = spreadExpr?.kind === "identifier" ? spreadExpr.text() : undefined;
+                      const idx = spreadIdent ? optionAliases.get(spreadIdent) : undefined;
+                      if (idx !== undefined && idx !== matchedPathParam.index) {
+                        optionsParamIndex = idx;
+                        optionsParamName = enclosingFn.params[idx]?.name;
+                      }
+                      // Any dynamic spread overrides earlier wrapper-set method
+                      wrapperFixedMethod = undefined;
+                      wrapperMethodSpreadRisk = true;
+                    } else if (child.kind === "pair") {
+                      const keyNode = child.childForField("key") ?? child.namedChildren()[0];
+                      const valNode = child.childForField("value") ?? child.namedChildren()[1];
+                      let keyText = keyNode?.text() ?? "";
+                      if (keyNode?.kind === "string") keyText = keyText.slice(1, -1);
+                      if (keyText.toLowerCase() === "method" && valNode?.kind === "string") {
+                        const rawM = valNode.text().slice(1, -1).toUpperCase();
+                        if (VALID_WRAPPER_HTTP_METHODS.has(rawM)) {
+                          wrapperFixedMethod = rawM as HttpMethod;
+                          wrapperMethodSpreadRisk = false;
+                        }
+                      }
+                    }
+                  }
+                }
+              } else if (enclosingFn.params.length > matchedPathParam.index + 1) {
+                // Wrapper only calls fetch(url) without options, or options handled internally
+              }
+
+              descriptors.push({
+                fnName: enclosingFn.fnName,
+                documentUri: uri,
+                definitionSpan: mapper.toSourceSpanFromUtf16(
+                  enclosingFn.fnNode.range.start,
+                  enclosingFn.fnNode.range.end,
+                  uri
+                ),
+                fetchCallStart: node.range.start,
+                fetchCallEnd: node.range.end,
+                pathParamIndex: matchedPathParam.index,
+                pathParamName: matchedPathParam.name,
+                optionsParamIndex,
+                optionsParamName,
+                baseUrlPrefix,
+                baseUrlState,
+                baseUrlReason,
+                baseUrlExpression,
+                baseUrlEnvExpression,
+                baseUrlUncertaintyReason,
+                baseUrlReasonCode,
+                baseUrlEvidence,
+                wrapperFixedMethod,
+                wrapperMethodSpreadRisk
+              });
+            }
+          }
+        }
+      }
+
+      for (const child of node.namedChildren()) {
+        walk(child, false);
+      }
+    }
+
+    walk(parsed.root);
+    if (descriptors.length > 0) {
+      result.set(uri, descriptors);
+    }
+  }
+
+  wrapperCache.set(cacheKey, result);
+  return result;
+}
+
+/**
+ * Checks whether an exported Fetch wrapper has at least one imported callsite in the indexed workspace.
+ */
+export function hasCrossModuleWrapperCallsites(
+  wrapper: FetchWrapperDescriptor,
+  index: LocalDeclarationIndex
+): boolean {
+  const importDecls = index.getDeclarationsByKind("import") as readonly LocalImportDeclaration[];
+  for (const imp of importDecls) {
+    const matchesSymbol =
+      imp.importedName === wrapper.fnName ||
+      (imp.importedName === "default" && imp.name === wrapper.fnName);
+    if (!matchesSymbol) continue;
+    if (!matchesModuleSpecifier(imp.documentUri, imp.moduleSpecifier, wrapper.documentUri)) {
+      continue;
+    }
+
+    const parsed = index.getParsedDocument(imp.documentUri);
+    if (!parsed) continue;
+
+    let called = false;
+    function scanCall(n: SyntaxNode): void {
+      if (called) return;
+      if (n.kind === "call_expression") {
+        const fnNode = n.childForField("function") ?? n.namedChildren()[0];
+        if (fnNode?.kind === "identifier" && fnNode.text() === imp.name) {
+          called = true;
+          return;
+        }
+      }
+      for (const c of n.namedChildren()) scanCall(c);
+    }
+    scanCall(parsed.root);
+    if (called) return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether an exported Fetch wrapper has at least one call site inside its own defining module.
+ */
+export function hasSameModuleWrapperCallsites(
+  wrapper: FetchWrapperDescriptor,
+  index: LocalDeclarationIndex
+): boolean {
+  const parsed = index.getParsedDocument(wrapper.documentUri);
+  if (!parsed) return false;
+
+  const definitionStart = wrapper.definitionSpan.range.start;
+  const definitionEnd = wrapper.definitionSpan.range.end;
+  let called = false;
+  function scanCall(n: SyntaxNode): void {
+    if (called) return;
+    if (n.kind === "call_expression") {
+      const fnNode = n.childForField("function") ?? n.namedChildren()[0];
+      const isInsideDefinition =
+        n.range.start >= definitionStart && n.range.end <= definitionEnd;
+      if (
+        !isInsideDefinition &&
+        fnNode?.kind === "identifier" &&
+        fnNode.text() === wrapper.fnName
+      ) {
+        called = true;
+        return;
+      }
+    }
+    for (const c of n.namedChildren()) scanCall(c);
+  }
+  scanCall(parsed.root);
+  return called;
+}
+
+/**
+ * Builds a map of locally bound function names in `documentUri` that resolve to an
+ * exported 1-hop Fetch wrapper in another module.
+ */
+export function resolveImportedFetchWrappers(
+  documentUri: DocumentUri,
+  index: LocalDeclarationIndex,
+  resolver?: LocalReferenceResolver
+): Map<string, FetchWrapperDescriptor> {
+  const allWrappers = discoverFetchWrappers(index, resolver);
+  const resolved = new Map<string, FetchWrapperDescriptor>();
+  if (allWrappers.size === 0) {
+    return resolved;
+  }
+
+  const imports = index.getDeclarationsByKind("import", documentUri) as readonly LocalImportDeclaration[];
+  for (const imp of imports) {
+    for (const [targetUri, descriptors] of allWrappers.entries()) {
+      if (targetUri === documentUri) continue;
+      if (!matchesModuleSpecifier(documentUri, imp.moduleSpecifier, targetUri)) {
+        continue;
+      }
+      const match = descriptors.find(
+        (d) =>
+          imp.importedName === d.fnName ||
+          (imp.importedName === "default" && descriptors.length === 1)
+      );
+      if (match) {
+        resolved.set(imp.name, match);
+      }
+    }
+  }
+
+  return resolved;
 }

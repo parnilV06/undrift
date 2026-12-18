@@ -5,6 +5,37 @@ import type { ByteRange, SyntaxNode, TextRange } from "@undrift/core";
 import type Parser from "web-tree-sitter";
 import type { PositionMapper } from "../position-mapping";
 
+export interface SyntaxErrorTracker {
+  readonly unsuppressedNodeKeys: ReadonlySet<string>;
+}
+
+const errorTrackers = new WeakMap<PositionMapper, SyntaxErrorTracker>();
+
+function buildSyntaxNodeKey(node: Parser.SyntaxNode): string {
+  const maybeId = (node as { id?: unknown }).id;
+  if (typeof maybeId === "number") {
+    return `id:${maybeId}`;
+  }
+  const missingFlag = typeof node.isMissing === "function" ? node.isMissing() : false;
+  return `${node.type}:${node.startIndex}:${node.endIndex}:${String(missingFlag)}`;
+}
+
+/**
+ * Registers which `ERROR` / `MISSING` nodes represent genuine unsuppressed syntax errors
+ * for a parsed document's {@link PositionMapper}, so suppressed grammar artifacts do not
+ * poison ancestor `containsSyntaxError()` checks.
+ */
+export function registerSyntaxErrorTracker(mapper: PositionMapper, tracker: SyntaxErrorTracker): void {
+  errorTrackers.set(mapper, tracker);
+}
+
+/**
+ * Returns the canonical tracking key for a Tree-sitter syntax node.
+ */
+export function getSyntaxNodeTrackingKey(node: Parser.SyntaxNode): string {
+  return buildSyntaxNodeKey(node);
+}
+
 /**
  * Binding-neutral syntax-node facade wrapping a concrete web-tree-sitter SyntaxNode.
  * Encapsulates Tree-sitter and WASM runtime details and exposes normalized UTF-16 coordinates.
@@ -89,4 +120,60 @@ export class SyntaxNodeFacade implements SyntaxNode {
     const p = this.inner.parent;
     return p ? new SyntaxNodeFacade(p, this.mapper) : undefined;
   }
+
+  /**
+   * Returns true if this syntax node or any descendant contains an unsuppressed syntax error or missing token.
+   */
+  containsSyntaxError(): boolean {
+    const hasNativeError = typeof this.inner.hasError === "function" ? this.inner.hasError() : false;
+    if (!hasNativeError) {
+      return false;
+    }
+
+    const tracker = errorTrackers.get(this.mapper);
+    if (!tracker) {
+      return true;
+    }
+    if (tracker.unsuppressedNodeKeys.size === 0) {
+      return false;
+    }
+
+    return hasTrackedErrorDescendant(this.inner, tracker.unsuppressedNodeKeys);
+  }
+
+  /**
+   * Returns true if this syntax node represents an unsuppressed missing token inserted during parser recovery.
+   */
+  isMissingToken(): boolean {
+    const isNativeMissing = typeof this.inner.isMissing === "function" ? this.inner.isMissing() : false;
+    if (!isNativeMissing) {
+      return false;
+    }
+
+    const tracker = errorTrackers.get(this.mapper);
+    if (!tracker) {
+      return true;
+    }
+
+    return tracker.unsuppressedNodeKeys.has(buildSyntaxNodeKey(this.inner));
+  }
+}
+
+function hasTrackedErrorDescendant(node: Parser.SyntaxNode, unsuppressedKeys: ReadonlySet<string>): boolean {
+  if (typeof node.hasError === "function" && !node.hasError()) {
+    return false;
+  }
+
+  const isMissing = typeof node.isMissing === "function" && node.isMissing();
+  if (isMissing || node.type === "ERROR") {
+    return unsuppressedKeys.has(buildSyntaxNodeKey(node));
+  }
+
+  for (const child of node.children ?? []) {
+    if (hasTrackedErrorDescendant(child, unsuppressedKeys)) {
+      return true;
+    }
+  }
+
+  return false;
 }

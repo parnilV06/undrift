@@ -279,7 +279,7 @@ describe("Effective Route Resolution & Dynamic URL Analysis", () => {
   });
 
   describe("Workstream B: Composed URL templates", () => {
-    it("extracts static path from template with base URL and query builder (Expense Tracker pattern)", async () => {
+    it("preserves explicit relative route and empty env-fallback uncertainty without claiming verified effective route (Expense Tracker pattern)", async () => {
       const clientDoc = makeDoc(
         "file:///client/services/transactionsApi.js",
         `
@@ -299,24 +299,36 @@ describe("Effective Route Resolution & Dynamic URL Analysis", () => {
       const parsed = await parser.parse({ document: clientDoc });
       const result = extractFetchObservations(clientDoc, parsed);
 
-      expect(result.warnings).toHaveLength(0);
+      expect(result.warnings).toHaveLength(2);
+      expect(
+        result.warnings.every(
+          (w) =>
+            w.code === "DYNAMIC_ROUTE" &&
+            w.affectsCompleteness === true &&
+            w.reasonCode === "env-fallback"
+        )
+      ).toBe(true);
       expect(result.observations).toHaveLength(2);
 
       const txObs = result.observations.find(
-        (o) => o.endpoint.path.value?.rawPath === "/api/transactions"
+        (o) => o.endpoint.relativePath?.value?.rawPath === "/api/transactions"
       );
       expect(txObs).toBeDefined();
-      expect(txObs?.endpoint.path.state).toBe("known");
-      expect(txObs?.endpoint.path.value?.segments).toEqual([
+      expect(txObs?.endpoint.path.state).toBe("dynamic");
+      expect(txObs?.endpoint.baseUrlState).toBe("inferred");
+      expect(txObs?.endpoint.relativePath?.value?.segments).toEqual([
         { kind: "static", value: "api" },
         { kind: "static", value: "transactions" }
       ]);
+      expect(txObs?.endpoint.fallbackCandidate?.value?.rawPath).toBe("/api/transactions");
 
       const reportObs = result.observations.find(
-        (o) => o.endpoint.path.value?.rawPath === "/api/transactions/reports/categories"
+        (o) =>
+          o.endpoint.relativePath?.value?.rawPath === "/api/transactions/reports/categories"
       );
       expect(reportObs).toBeDefined();
-      expect(reportObs?.endpoint.path.state).toBe("known");
+      expect(reportObs?.endpoint.path.state).toBe("dynamic");
+      expect(reportObs?.endpoint.baseUrlState).toBe("inferred");
     });
 
     it("handles unexported helper without callsites conservatively without fabricating parameter (Expense Tracker pattern)", async () => {

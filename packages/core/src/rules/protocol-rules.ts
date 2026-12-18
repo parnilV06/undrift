@@ -1,6 +1,8 @@
 // Protocol drift rules for UND100, UND110, UND120, and UND130 as specified in LLD.md Section 10.4–10.7 and 11.1.
 // Evaluates endpoint existence, method conflicts, and suspected route mismatches.
 
+import type { SourceSpan } from "../domain/evidence";
+import { withLocationRole } from "../domain/evidence";
 import type { AnalysisWarning, Finding } from "../domain/finding";
 import { createFindingId } from "../domain/finding";
 import type { ApiObservation, RoutePattern } from "../domain/observation";
@@ -100,6 +102,31 @@ function mergeLimitations(limitationsList: (AnalysisWarning[] | undefined)[]): A
 }
 
 /**
+ * Returns true if a consumer observation's route/method relies on an unverified
+ * fallback, dynamic expression, or completeness-affecting route limitation.
+ */
+function hasUncertainConsumerRoute(consumer: ApiObservation): boolean {
+  if (
+    consumer.endpoint.baseUrlState === "inferred" ||
+    consumer.endpoint.baseUrlState === "dynamic" ||
+    consumer.endpoint.baseUrlState === "unknown"
+  ) {
+    return true;
+  }
+
+  return Boolean(
+    consumer.limitations?.some(
+      (lim) =>
+        lim.affectsCompleteness &&
+        (!lim.targetDimension ||
+          lim.targetDimension === "route" ||
+          lim.targetDimension === "method" ||
+          lim.targetDimension === "all")
+    )
+  );
+}
+
+/**
  * Evaluates UND120 (HTTP Method Conflict) for a candidate relationship.
  * Requires structurally matching known routes and two known, different HTTP methods.
  */
@@ -121,6 +148,10 @@ export function evaluateMethodConflictRule(
     return undefined;
   }
 
+  if (hasUncertainConsumerRoute(consumer)) {
+    return undefined;
+  }
+
   const cMethod = getKnownMethod(consumer);
   const pMethod = getKnownMethod(provider);
   const cRoute = getKnownRoute(consumer);
@@ -136,7 +167,10 @@ export function evaluateMethodConflictRule(
     return undefined;
   }
 
-  const sourceLocations = [...(consumer.source ?? []), ...(provider.source ?? [])];
+  const sourceLocations: SourceSpan[] = [
+    ...(consumer.source ?? []).map((s) => withLocationRole(s, "consumer")),
+    ...(provider.source ?? []).map((s) => withLocationRole(s, "provider"))
+  ];
   const limitations = mergeLimitations([
     rel.limitations,
     consumer.limitations,
@@ -208,6 +242,10 @@ export function evaluateSuspectedRouteMismatchRule(
     return undefined;
   }
 
+  if (hasUncertainConsumerRoute(consumer)) {
+    return undefined;
+  }
+
   const cMethod = getKnownMethod(consumer);
   const pMethod = getKnownMethod(provider);
   const cRoute = getKnownRoute(consumer);
@@ -236,7 +274,10 @@ export function evaluateSuspectedRouteMismatchRule(
     }
   }
 
-  const sourceLocations = [...(consumer.source ?? []), ...(provider.source ?? [])];
+  const sourceLocations: SourceSpan[] = [
+    ...(consumer.source ?? []).map((s) => withLocationRole(s, "consumer")),
+    ...(provider.source ?? []).map((s) => withLocationRole(s, "provider"))
+  ];
   const limitations = mergeLimitations([
     rel.limitations,
     consumer.limitations,
@@ -341,12 +382,22 @@ export function evaluateMissingProviderRule(
     return undefined;
   }
 
-  // Do not treat dynamic or unresolved routes as known missing endpoints
-  if (cRoute.segments.some((seg) => seg.kind === "unresolved")) {
+  // Do not treat dynamic, partial-base, unverified fallback, or unresolved routes as known missing endpoints
+  if (
+    consumer.endpoint.baseUrlState === "inferred" ||
+    consumer.endpoint.baseUrlState === "dynamic" ||
+    consumer.endpoint.baseUrlState === "unknown" ||
+    cRoute.segments.some((seg) => seg.kind === "unresolved")
+  ) {
     return undefined;
   }
 
-  const sourceLocations = consumer.source ?? [];
+  const evidenceStrength =
+    consumer.endpoint.path.state === "known" ? consumer.endpoint.path.strength : "direct";
+
+  const sourceLocations: SourceSpan[] = (consumer.source ?? []).map((s) =>
+    withLocationRole(s, "consumer")
+  );
   const limitations = mergeLimitations([rel.limitations, consumer.limitations]);
 
   const id = createFindingId({
@@ -365,7 +416,7 @@ export function evaluateMissingProviderRule(
     summary,
     method: cMethod,
     route: formatRoutePattern(cRoute),
-    evidenceStrength: "direct",
+    evidenceStrength,
     sourceLocations,
     limitations
   });
@@ -379,7 +430,7 @@ export function evaluateMissingProviderRule(
     title: "No compatible provider found",
     summary,
     explanation: formatExplanationText(structuredExplanation),
-    evidenceStrength: "direct",
+    evidenceStrength,
     relationshipId: rel.id,
     observationIds: [consumer.id],
     sourceLocations,
@@ -450,7 +501,9 @@ export function evaluateNoKnownConsumerRule(
     return undefined;
   }
 
-  const sourceLocations = provider.source ?? [];
+  const sourceLocations: SourceSpan[] = (provider.source ?? []).map((s) =>
+    withLocationRole(s, "provider")
+  );
   const limitations = mergeLimitations([rel.limitations, provider.limitations]);
 
   const id = createFindingId({
@@ -556,7 +609,6 @@ export function evaluateProtocolRules(
     if (
       rel.matchKind === "exact" ||
       rel.matchKind === "method-conflict" ||
-      rel.matchKind === "suspected-route-conflict" ||
       rel.matchKind === "ambiguous"
     ) {
       if (rel.consumerId) {
@@ -586,9 +638,26 @@ export function evaluateProtocolRules(
   }
 
   // 2. Evaluate UND130 (Suspected Route Mismatch)
+  // Only mark a consumer/provider as explained if UND130 was actually established.
+  // If UND130 is rejected (e.g., differing segments are unrelated), preserve fallback unmatched evaluation for UND100/UND110.
+  const rejectedSuspectedAsUnmatched: ContractRelationship[] = [];
   for (const rel of sortedRelationships) {
     if (rel.matchKind === "suspected-route-conflict") {
-      addFinding(evaluateSuspectedRouteMismatchRule(rel, obsMap));
+      const und130 = evaluateSuspectedRouteMismatchRule(rel, obsMap);
+      if (und130) {
+        addFinding(und130);
+        if (rel.consumerId) {
+          explainedConsumerIds.add(rel.consumerId);
+        }
+        if (rel.providerId) {
+          matchedProviderIds.add(rel.providerId);
+        }
+      } else {
+        rejectedSuspectedAsUnmatched.push({
+          ...rel,
+          matchKind: "unmatched"
+        });
+      }
     }
   }
 
@@ -598,10 +667,20 @@ export function evaluateProtocolRules(
       addFinding(evaluateMissingProviderRule(rel, obsMap, isBackendComplete, explainedConsumerIds));
     }
   }
+  for (const rel of rejectedSuspectedAsUnmatched) {
+    if (rel.consumerId) {
+      addFinding(evaluateMissingProviderRule(rel, obsMap, isBackendComplete, explainedConsumerIds));
+    }
+  }
 
   // 4. Evaluate UND110 (Provider with no known consumer)
   for (const rel of sortedRelationships) {
     if (rel.matchKind === "unmatched" && rel.providerId) {
+      addFinding(evaluateNoKnownConsumerRule(rel, obsMap, isConsumerComplete, matchedProviderIds));
+    }
+  }
+  for (const rel of rejectedSuspectedAsUnmatched) {
+    if (rel.providerId) {
       addFinding(evaluateNoKnownConsumerRule(rel, obsMap, isConsumerComplete, matchedProviderIds));
     }
   }

@@ -12,6 +12,66 @@ export const SUPPORTED_EXTENSIONS = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx
 
 export type SupportedFileExtension = (typeof SUPPORTED_EXTENSIONS)[number];
 
+export const DEFAULT_TEST_FILE_EXCLUDE_GLOBS = [
+  "**/tests/**",
+  "**/__tests__/**",
+  "**/*.test.js",
+  "**/*.test.mjs",
+  "**/*.test.cjs",
+  "**/*.test.jsx",
+  "**/*.test.ts",
+  "**/*.test.tsx",
+  "**/*.spec.js",
+  "**/*.spec.mjs",
+  "**/*.spec.cjs",
+  "**/*.spec.jsx",
+  "**/*.spec.ts",
+  "**/*.spec.tsx"
+] as const;
+
+/**
+ * Checks whether a supported source file path or URI belongs to a recognized test file
+ * (inside a `tests/` or `__tests__/` directory, or named `*.test.*` / `*.spec.*`).
+ * Non-source files always return false.
+ */
+export function isTestSourceFile(pathOrUri: string): boolean {
+  if (!isSupportedSourceFile(pathOrUri)) {
+    return false;
+  }
+  return isPathExcluded(pathOrUri, DEFAULT_TEST_FILE_EXCLUDE_GLOBS);
+}
+
+/**
+ * Checks whether a finding originates from recognized test files or carries `sourceScope === "test"`.
+ */
+export function isTestOriginFinding(finding: {
+  sourceScope?: "production" | "test";
+  sourceLocations?: readonly { uri: string }[];
+}): boolean {
+  if (finding.sourceScope === "test") {
+    return true;
+  }
+  if (finding.sourceScope === "production") {
+    return false;
+  }
+  return Array.isArray(finding.sourceLocations)
+    ? finding.sourceLocations.some((loc) => isTestSourceFile(loc.uri))
+    : false;
+}
+
+/**
+ * Filters out test-origin findings from active presentation/diagnostics when `includeTests` is false,
+ * leaving persisted snapshot records unmutated.
+ */
+export function filterPresentedFindings<
+  T extends { sourceScope?: "production" | "test"; sourceLocations?: readonly { uri: string }[] }
+>(findings: readonly T[], includeTests: boolean): readonly T[] {
+  if (includeTests) {
+    return findings;
+  }
+  return findings.filter((f) => !isTestOriginFinding(f));
+}
+
 /**
  * Default directory and file patterns excluded from workspace discovery
  * as mandated by TRD.md and LLD.md.
@@ -207,9 +267,33 @@ export interface WorkspaceSnapshotResult {
   status: WorkspaceSnapshotStatus;
   workspaceRootUris: DocumentUri[];
   documents: SourceDocument[];
+  /** Configuration file snapshots (Vite config, active .env files, package.json). */
+  configurationFiles?: SourceDocument[];
+  /** True when one or more configuration files could not be read. */
+  configurationFilesIncomplete?: boolean;
   failures: WorkspaceSnapshotFailure[];
   totalDiscovered: number;
   totalAcquired: number;
+}
+
+/**
+ * Checks whether a path/URI names a workspace configuration file relevant to
+ * Vite environment resolution (active `.env*` files, `vite.config.*`, `package.json`).
+ */
+export function isWorkspaceConfigFile(pathOrUri: string): boolean {
+  const normalized = pathOrUri.replace(/\\/g, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+  if (base === "package.json") return true;
+  if (/^vite\.config\.(?:[cm]?[jt]s)$/i.test(base)) return true;
+  if (!base.startsWith(".env")) return false;
+  const lower = base.toLowerCase();
+  if (lower.endsWith(".example") || lower.endsWith(".sample") || lower.endsWith(".template")) {
+    return false;
+  }
+  if (base === ".env" || base === ".env.local") return true;
+  const remainder = base.slice(4);
+  if (!remainder.startsWith(".")) return false;
+  return /^[A-Za-z0-9_-]+(?:\.local)?$/.test(remainder.slice(1));
 }
 
 /**
@@ -220,6 +304,8 @@ export interface WorkspaceSnapshotOptions {
   additionalExcludeGlobs?: string[];
   /** Whether to respect VS Code files.exclude and search.exclude settings (default true). */
   useVsCodeExcludes?: boolean;
+  /** Whether to include recognized test files (overrides undrift.analysis.includeTests when provided). */
+  includeTests?: boolean;
   /** Maximum number of files to discover. */
   maxResults?: number;
 }
@@ -304,6 +390,7 @@ export class WorkspaceSourceSnapshotProvider {
           ? excludePatterns[0]
           : `{${excludePatterns.join(",")}}`;
     const includePattern = `**/*{${SUPPORTED_EXTENSIONS.join(",")}}`;
+    const configurationPatterns = ["**/.env*", "**/vite.config.*", "**/package.json"] as const;
 
     // 1. Discover on-disk files via workspace findFiles
     let discoveredUris: readonly UriLike[] = [];
@@ -328,6 +415,22 @@ export class WorkspaceSourceSnapshotProvider {
         totalDiscovered: 0,
         totalAcquired: 0
       };
+    }
+
+    // 1b. Discover workspace configuration files relevant to Vite environment resolution
+    const configurationUris: UriLike[] = [];
+    for (const pattern of configurationPatterns) {
+      try {
+        const found = await this.accessor.findFiles(
+          pattern,
+          excludeGlobString,
+          undefined,
+          cancellationToken
+        );
+        configurationUris.push(...found);
+      } catch {
+        // Configuration discovery failures preserve environment uncertainty elsewhere.
+      }
     }
 
     // 2. Map open documents for buffer precedence and untracked buffer discovery
@@ -365,10 +468,34 @@ export class WorkspaceSourceSnapshotProvider {
         status: "empty",
         workspaceRootUris,
         documents: [],
+        configurationFiles: [],
+        configurationFilesIncomplete: false,
         failures: [],
         totalDiscovered: 0,
         totalAcquired: 0
       };
+    }
+
+    // 2b. Collect configuration file candidates (deduplicated, workspace-scoped)
+    const configurationUriMap = new Map<string, UriLike>();
+    for (const uri of configurationUris) {
+      const uriStr = uri.toString();
+      if (
+        isWorkspaceConfigFile(uriStr) &&
+        !isPathExcluded(uriStr, excludePatterns) &&
+        this.isUriInWorkspaceFolders(uriStr, workspaceRootUris)
+      ) {
+        configurationUriMap.set(uriStr, uri);
+      }
+    }
+    for (const [uriStr, openDoc] of openDocsMap.entries()) {
+      if (
+        isWorkspaceConfigFile(uriStr) &&
+        !isPathExcluded(uriStr, excludePatterns) &&
+        this.isUriInWorkspaceFolders(uriStr, workspaceRootUris)
+      ) {
+        configurationUriMap.set(uriStr, openDoc.uri);
+      }
     }
 
     // 3. Acquire source snapshot for each discovered file
@@ -407,6 +534,26 @@ export class WorkspaceSourceSnapshotProvider {
       }
     }
 
+    // 3b. Acquire configuration file snapshots (failure preserves environment uncertainty)
+    const configurationFiles: SourceDocument[] = [];
+    let configurationFilesIncomplete = false;
+    for (const [uriStr, uri] of configurationUriMap.entries()) {
+      if (cancellationToken?.isCancellationRequested) {
+        configurationFilesIncomplete = true;
+        break;
+      }
+      try {
+        const openDoc = openDocsMap.get(uriStr);
+        if (openDoc) {
+          configurationFiles.push(this.captureConfigurationOpenDocument(openDoc));
+        } else {
+          configurationFiles.push(await this.readDiskConfigurationDocument(uri));
+        }
+      } catch {
+        configurationFilesIncomplete = true;
+      }
+    }
+
     // Determine status
     let status: WorkspaceSnapshotStatus;
     if (failures.length === 0) {
@@ -421,6 +568,8 @@ export class WorkspaceSourceSnapshotProvider {
       status,
       workspaceRootUris,
       documents,
+      configurationFiles,
+      configurationFilesIncomplete,
       failures,
       totalDiscovered,
       totalAcquired: documents.length
@@ -473,7 +622,49 @@ export class WorkspaceSourceSnapshotProvider {
       text,
       contentHash,
       documentVersion: initialVersion,
-      isDirty: openDoc.isDirty
+      isDirty: openDoc.isDirty,
+      isTestFile: isTestSourceFile(uriStr)
+    };
+  }
+
+  /**
+   * Captures an open configuration document buffer with version-consistency verification.
+   */
+  private captureConfigurationOpenDocument(openDoc: OpenDocumentAccessor): SourceDocument {
+    const initialVersion = openDoc.version;
+    const text = openDoc.getText();
+    if (initialVersion !== openDoc.version) {
+      throw new Error(
+        `Configuration document revision changed during snapshot creation for '${openDoc.uri.toString()}'.`
+      );
+    }
+    const uriStr = openDoc.uri.toString();
+    return {
+      uri: uriStr,
+      languageId: "plaintext",
+      text,
+      contentHash: computeContentHash(text),
+      documentVersion: initialVersion,
+      isDirty: openDoc.isDirty,
+      isTestFile: false
+    };
+  }
+
+  /**
+   * Reads a configuration file from workspace storage and builds an immutable snapshot.
+   */
+  private async readDiskConfigurationDocument(uri: UriLike): Promise<SourceDocument> {
+    const uriStr = uri.toString();
+    const bytes = await this.accessor.readFile(uri);
+    const text = Buffer.from(bytes).toString("utf8");
+    return {
+      uri: uriStr,
+      languageId: "plaintext",
+      text,
+      contentHash: computeContentHash(text),
+      documentVersion: undefined,
+      isDirty: false,
+      isTestFile: false
     };
   }
 
@@ -493,8 +684,30 @@ export class WorkspaceSourceSnapshotProvider {
       text,
       contentHash,
       documentVersion: undefined,
-      isDirty: false
+      isDirty: false,
+      isTestFile: isTestSourceFile(uriStr)
     };
+  }
+
+  /**
+   * Resolves whether recognized test files should be included in workspace analysis.
+   */
+  private resolveIncludeTests(): boolean {
+    if (typeof this.options.includeTests === "boolean") {
+      return this.options.includeTests;
+    }
+    if (this.accessor.getConfiguration) {
+      try {
+        const analysisConfig = this.accessor.getConfiguration("undrift.analysis");
+        const configured = analysisConfig.get<boolean>("includeTests");
+        if (typeof configured === "boolean") {
+          return configured;
+        }
+      } catch {
+        // Fall back safely to default false
+      }
+    }
+    return false;
   }
 
   /**
@@ -502,6 +715,12 @@ export class WorkspaceSourceSnapshotProvider {
    */
   private resolveExclusions(): string[] {
     const exclusions = new Set<string>(DEFAULT_EXCLUDE_GLOBS);
+
+    if (!this.resolveIncludeTests()) {
+      for (const pattern of DEFAULT_TEST_FILE_EXCLUDE_GLOBS) {
+        exclusions.add(pattern);
+      }
+    }
 
     if (this.options.additionalExcludeGlobs) {
       for (const pattern of this.options.additionalExcludeGlobs) {

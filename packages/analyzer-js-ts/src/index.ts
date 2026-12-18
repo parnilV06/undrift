@@ -60,3 +60,24 @@ export {
   type CrossModuleFlowResolutionResult,
   type FlowResolutionOptions
 } from "./shapes/cross-module-flow-resolver";
+export {
+  WorkspaceEnvironmentResolver,
+  createWorkspaceEnvironmentResolver,
+  parseDotenvContent,
+  expandEnvValues,
+  isViteConfigFileName,
+  isActiveEnvFileName,
+  isWorkspaceConfigurationFile,
+  uriToWorkspacePath,
+  type WorkspaceEnvironmentInput,
+  type EnvLookupResolution
+} from "./project-index/workspace-environment";
+export {
+  resolveBaseUrlExpression,
+  classifyEnvLookup,
+  isEnvOrRuntimeLookup,
+  joinClientBaseUrl,
+  extractPathnamePrefix,
+  type BaseUrlResolution,
+  type ClassifiedEnvLookup
+} from "./project-index/base-url-resolver";

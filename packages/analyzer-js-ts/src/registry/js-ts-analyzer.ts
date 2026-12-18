@@ -21,6 +21,10 @@ import {
   createLocalReferenceResolver
 } from "../project-index/local-reference-resolver";
 import { ExpressMountRegistry } from "../backend/express-mount-resolver";
+import {
+  WorkspaceEnvironmentResolver,
+  createWorkspaceEnvironmentResolver
+} from "../project-index/workspace-environment";
 
 const SUPPORTED_LANGUAGES = new Set([
   "javascript",
@@ -66,10 +70,31 @@ export class JsTsAnalyzer implements LanguageAnalyzerPort {
   async analyze(input: AnalyzerInput, signal?: AbortSignal): Promise<AnalyzerOutput> {
     signal?.throwIfAborted();
 
+    // Resolve the workspace Vite environment once per project index (analysis generation).
+    let workspaceEnvironment = input.projectIndex?.workspaceEnvironment as
+      | WorkspaceEnvironmentResolver
+      | undefined;
+    if (!workspaceEnvironment && input.projectIndex) {
+      workspaceEnvironment = createWorkspaceEnvironmentResolver({
+        configurationFiles: (input.projectIndex.configurationFiles ?? []) as readonly import("@undrift/core").SourceDocument[],
+        workspaceRootUris: input.projectIndex.workspaceRootUris ?? [],
+        modeOverride: input.projectIndex.environmentMode,
+        processEnvOverrides: input.projectIndex.environmentOverrides?.processEnv,
+        configurationFilesIncomplete: input.projectIndex.configurationFilesIncomplete === true
+      });
+      (input.projectIndex as { workspaceEnvironment?: WorkspaceEnvironmentResolver }).workspaceEnvironment =
+        workspaceEnvironment;
+      (input.projectIndex as { workspaceEnvironmentStatus?: unknown }).workspaceEnvironmentStatus =
+        workspaceEnvironment.getSummary();
+    } else if (workspaceEnvironment && input.projectIndex) {
+      (input.projectIndex as { workspaceEnvironmentStatus?: unknown }).workspaceEnvironmentStatus =
+        workspaceEnvironment.getSummary();
+    }
+
     let resolver = this.resolver;
     if (!resolver && input.projectIndex) {
       if (isLocalDeclarationIndex(input.projectIndex)) {
-        resolver = createLocalReferenceResolver(input.projectIndex);
+        resolver = createLocalReferenceResolver(input.projectIndex, workspaceEnvironment);
       } else if (
         "resolver" in input.projectIndex &&
         input.projectIndex.resolver instanceof LocalReferenceResolver
@@ -79,14 +104,23 @@ export class JsTsAnalyzer implements LanguageAnalyzerPort {
         "declarationIndex" in input.projectIndex &&
         isLocalDeclarationIndex(input.projectIndex.declarationIndex)
       ) {
-        resolver = createLocalReferenceResolver(input.projectIndex.declarationIndex);
+        resolver = createLocalReferenceResolver(
+          input.projectIndex.declarationIndex,
+          workspaceEnvironment
+        );
       } else if (typeof input.projectIndex.getAllParsedDocuments === "function") {
         const allParsed = input.projectIndex.getAllParsedDocuments();
         if (allParsed.length > 0) {
           const declIndex = createLocalDeclarationIndex(allParsed);
-          resolver = createLocalReferenceResolver(declIndex);
+          resolver = createLocalReferenceResolver(declIndex, workspaceEnvironment);
           (input.projectIndex as { resolver?: LocalReferenceResolver }).resolver = resolver;
         }
+      }
+    }
+    if (resolver && workspaceEnvironment && !resolver.workspaceEnvironment) {
+      resolver = new LocalReferenceResolver(resolver.index, workspaceEnvironment);
+      if (input.projectIndex) {
+        (input.projectIndex as { resolver?: LocalReferenceResolver }).resolver = resolver;
       }
     }
 
@@ -104,7 +138,7 @@ export class JsTsAnalyzer implements LanguageAnalyzerPort {
       } else if (typeof input.projectIndex.getAllParsedDocuments === "function") {
         const allParsed = input.projectIndex.getAllParsedDocuments();
         if (allParsed.length > 0) {
-          mountRegistry = ExpressMountRegistry.build(allParsed);
+          mountRegistry = ExpressMountRegistry.build(allParsed, resolver);
           (
             input.projectIndex as { expressMountRegistry?: ExpressMountRegistry }
           ).expressMountRegistry = mountRegistry;

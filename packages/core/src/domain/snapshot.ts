@@ -207,7 +207,8 @@ function cloneSourceSpan(s: SourceSpan): SourceSpan {
     range: { start: s.range.start, end: s.range.end },
     start: { line: s.start.line, character: s.start.character },
     end: { line: s.end.line, character: s.end.character },
-    byteRange: s.byteRange ? { start: s.byteRange.start, end: s.byteRange.end } : undefined
+    byteRange: s.byteRange ? { start: s.byteRange.start, end: s.byteRange.end } : undefined,
+    ...(s.role ? { role: s.role } : {})
   };
 }
 

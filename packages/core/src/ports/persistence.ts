@@ -71,6 +71,8 @@ export interface StatePersistencePort {
   resetHistory(workspaceId: WorkspaceId): Promise<void>;
   /** Deletes the persisted analysis snapshot for a workspace (e.g. for rollback). */
   deleteSnapshot?(workspaceId: WorkspaceId): Promise<void>;
+  /** Backs up (if feasible) and clears the persisted baseline snapshot without altering history. */
+  resetBaselineSnapshot?(workspaceId: WorkspaceId): Promise<{ backedUpSnapshotPath?: string }>;
 }
 
 /**

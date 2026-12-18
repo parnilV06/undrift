@@ -79,16 +79,28 @@ export function matchesModuleSpecifier(
   );
   const normResolved = normalizePath(resolved);
 
-  return (
-    normResolved === normTarget ||
-    normResolved + ".js" === normTarget ||
-    normResolved + ".jsx" === normTarget ||
-    normResolved + ".ts" === normTarget ||
-    normResolved + ".tsx" === normTarget ||
-    normResolved + "/index.js" === normTarget ||
-    normResolved + "/index.jsx" === normTarget ||
-    normResolved + "/index.ts" === normTarget ||
-    normResolved + "/index.tsx" === normTarget
+  const baseCandidates = [normResolved];
+  if (normResolved.endsWith(".js")) {
+    baseCandidates.push(normResolved.slice(0, -3) + ".ts", normResolved.slice(0, -3) + ".tsx");
+  } else if (normResolved.endsWith(".jsx")) {
+    baseCandidates.push(normResolved.slice(0, -4) + ".tsx");
+  } else if (normResolved.endsWith(".mjs")) {
+    baseCandidates.push(normResolved.slice(0, -4) + ".mts");
+  } else if (normResolved.endsWith(".cjs")) {
+    baseCandidates.push(normResolved.slice(0, -4) + ".cts");
+  }
+
+  return baseCandidates.some(
+    (candidate) =>
+      candidate === normTarget ||
+      candidate + ".js" === normTarget ||
+      candidate + ".jsx" === normTarget ||
+      candidate + ".ts" === normTarget ||
+      candidate + ".tsx" === normTarget ||
+      candidate + "/index.js" === normTarget ||
+      candidate + "/index.jsx" === normTarget ||
+      candidate + "/index.ts" === normTarget ||
+      candidate + "/index.tsx" === normTarget
   );
 }
 

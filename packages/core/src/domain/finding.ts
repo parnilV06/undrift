@@ -127,6 +127,7 @@ export interface Finding {
   limitations: AnalysisWarning[];
   fixProposalIds: FixProposalId[];
   structuredExplanation?: FindingExplanation;
+  sourceScope?: "production" | "test";
 }
 
 /**

@@ -58,6 +58,7 @@ export interface SourceDocument {
   contentHash: string;
   documentVersion?: number;
   isDirty?: boolean;
+  isTestFile?: boolean;
 }
 
 /**
@@ -95,4 +96,33 @@ export interface AnalysisCoverageSummary {
   filesWithWarnings: number;
   unresolvedPatterns: number;
   warnings: AnalysisWarning[];
+}
+
+/**
+ * Safe, value-free summary of one resolved Vite project environment.
+ * Environment variable values are intentionally never included.
+ */
+export interface WorkspaceEnvironmentProjectSummary {
+  readonly configUri: DocumentUri;
+  readonly configDir: string;
+  readonly envDir?: string;
+  readonly envDirState: "resolved" | "unresolvable" | "outside-workspace";
+  readonly envPrefix?: readonly string[];
+  readonly envPrefixState: "resolved" | "unresolvable";
+  readonly mode?: string;
+  readonly modeState: "resolved" | "ambiguous";
+  readonly modeSource: string;
+  readonly state: "loaded" | "unknown";
+  readonly loadedFiles: readonly string[];
+  readonly limitation?: string;
+}
+
+/**
+ * Workspace-level environment resolution status exposed in analysis results.
+ * Contains only mode, configuration paths, and file names (never raw values).
+ */
+export interface WorkspaceEnvironmentSummary {
+  readonly state: "configured" | "unconfigured";
+  readonly projects: readonly WorkspaceEnvironmentProjectSummary[];
+  readonly externalProcessEnvironmentAvailable: boolean;
 }

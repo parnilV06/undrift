@@ -37,3 +37,9 @@ export {
   type OverviewViewProviderOptions,
   type OverviewWebviewMessage
 } from "./overview-view";
+
+export {
+  resolveLocationRole,
+  type ResolvedLocationRoleKey,
+  type ResolvedLocationRoleInfo
+} from "./location-role";

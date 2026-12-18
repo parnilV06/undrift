@@ -330,8 +330,9 @@ UNDRIFT's V1 extraction scope is intentionally bounded. The analyzer recognizes 
 |---|---|---|
 | Standard Fetch | `fetch("/api/tasks")` | Route and default `GET` method |
 | Fetch with options | `fetch(url, { method, body })` | Static method and supported request payload details |
-| Axios methods | `axios.get/post/put/patch/delete(...)` | Method, route, and supported request-body information |
-| Static constants | `const API = "/api/tasks"; fetch(API)` | Same-document static value resolution |
+| Shared Fetch wrappers | 1-hop exported helpers (`request`, `apiRequest`) | Composed base prefix (`direct`, `resolved`, or `inferred` env fallback) + callsite path, preserving `relativePath` when base URL is unresolved |
+| Axios methods & configs | `axios.get/post/...`, `axios.create({ baseURL })`, `axios(config)`, `client.request(config)`, request-level `{ baseURL }` | Method, effective path (respecting object-spread precedence & absolute URLs), and cross-module client resolution |
+| Static & env-fallback constants | Same-document or 1-hop exported `const`, `.replace(/\/+$/, "")`, `import.meta.env.X ?? "/api/v1"` | Bounded static resolution or inferred fallback with explicit provenance |
 | Supported helper patterns | Statically traceable helper arguments and payload flows | Resolved route or payload details where the implemented analysis can establish provenance |
 
 ### Provider patterns
@@ -348,7 +349,9 @@ UNDRIFT's V1 extraction scope is intentionally bounded. The analyzer recognizes 
 
 The implementation evolved beyond isolated one-file extraction. The current analyzer includes bounded handling for:
 
-- Mounted Express routes and composed API URL patterns.
+- Mounted Express routes (including same-file/exported constant prefixes and recursive cross-file router chains) and faithful HTTP/mount URL concatenation without silent prefix stripping or duplicate-prefix removal.
+- Bounded cross-module Axios client discovery, object-spread precedence (`{ ...defaults, baseURL }` vs `{ baseURL, ...defaults }`), request-level `{ baseURL }` overrides, and absolute URL bypass.
+- Parser error recovery and classification distinguishing valid unsupported grammar constructs (e.g., TS `accessor` class fields) from syntax errors, extracting intact sibling endpoints around localized malformed regions while keeping coverage incomplete.
 - Next.js dynamic and nested dynamic route normalization.
 - Static request payload inference from supported expressions.
 - Statically traceable API helper route arguments.
@@ -570,29 +573,26 @@ Every extracted fact should carry enough context for the analysis engine to deci
 
 | Evidence concept | Meaning |
 |---|---|
-| `direct` | Directly present in a recognized source construct |
-| `resolved` | Obtained by resolving a supported static declaration or reference |
-| `inferred` | Derived through a supported inference with traceable provenance |
+| `direct` (`known`) | Directly present in a recognized source construct |
+| `resolved` | Obtained by resolving a bounded local or 1-hop imported static declaration |
+| `inferred` | Derived through an explicitly supported inference (e.g., static env fallback `import.meta.env.X ?? "/api/v1"` or heuristic similarity) |
+| `partial` (`relativePath` preserved) | Independently known parts (such as method or relative route path) when base URL or shape completeness cannot be fully established |
+| `dynamic` | Depends on runtime values without a static resolution |
 | `unknown` | The available source does not justify a reliable value |
+| `unsupported-syntax` | Valid language syntax beyond the bundled Tree-sitter grammar (`UNSUPPORTED_PATTERN` / `UND900`) |
+| `invalid-syntax` | Genuine or unrecovered syntax error (`PARSE_ERROR` / `UND920`) |
 
-UNDRIFT uses explicit knowledge states rather than pretending every expression can be statically evaluated.
+### Coverage, parser recovery, and definitive drift conditions
 
-```ts
-// Direct evidence: a literal route.
-fetch("/api/tasks");
+Analysis coverage is not just a progress indicator. It governs both parser recovery and whether absence-based drift conclusions can be trusted:
 
-// Resolved evidence: a same-document static constant.
-const TASKS_API = "/api/tasks";
-fetch(TASKS_API);
+- **Parser recovery & error isolation:** A localized parse error preserves intact sibling endpoints outside the `ERROR` subtree (and across independent files) for matching and inspection, while intentionally rejecting malformed calls themselves and keeping affected scope coverage incomplete so accepted snapshots are never overwritten by incomplete runs.
+- **Conditions for definitive drift (`UND100`, `UND110`, `UND120`, `UND130`):**
+  - `UND120` (method conflict) and `UND130` (suspected route mismatch) require known route shapes and compatible known/conflicting methods.
+  - `UND100` (missing provider) requires a complete backend scope and rejects consumers whose route is dynamic or whose `baseUrlState` is `dynamic`/`unknown`.
+  - `UND110` (provider with no known consumer) is informational only and requires a complete consumer scope so unresolved wrappers or parse-errored frontend files never trigger false orphaned-provider notices.
 
-// Unknown or dynamic: runtime construction cannot be assumed.
-const endpoint = getEndpointFromRuntimeConfig();
-fetch(endpoint);
-```
-
-### Coverage is part of the result
-
-Analysis coverage is not just a progress indicator. It affects whether the engine can responsibly conclude that a consumer or provider is absent. If a scan is incomplete or a relevant pattern is unsupported, UNDRIFT preserves that limitation so that absence is not misreported as confirmed drift.
+Analysis coverage is part of the integrity contract: UNDRIFT preserves incomplete coverage and uncertainty rather than manufacturing certainty from partial evidence.
 
 ---
 
@@ -878,9 +878,10 @@ UNDRIFT V1 is intentionally scoped. The following boundaries should be understoo
 <details>
 <summary><strong>Static-analysis boundaries</strong></summary>
 
-- Runtime-generated URLs, computed methods, dynamic route registration, and complex wrapper functions may not be statically resolvable.
-- Complex import graphs, aliasing, and cross-module dataflow are supported only where explicitly implemented.
-- Some request or response shapes may be partial because the relevant construction or type information cannot be established.
+- Runtime-generated URLs, computed methods, multi-hop wrapper chains (`>= 2` hops), complex URL builder classes, and arbitrary `.replace()` / helper calls cannot be statically resolved and remain `dynamic`/`unknown`.
+- Complex import graphs, barrel re-exports, dynamic `require(...)`, and Express `req.body` schema inference outside supported TypeScript/Next.js/shape patterns remain incomplete unless explicitly supported.
+- An environment fallback (`import.meta.env.X ?? "/api/v1"`) relies on the fallback suffix matching runtime deployment prefix semantics; non-matching production env overrides cannot be detected statically.
+- Severe unclosed delimiter errors near top-level declarations can still cause Tree-sitter LR recovery to merge subsequent sibling statements into an `ERROR` subtree.
 - Dynamic expressions are not executed to discover their runtime value.
 - A missing match is not automatically proof that an endpoint is unused or dead.
 

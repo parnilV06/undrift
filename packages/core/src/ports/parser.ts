@@ -14,6 +14,8 @@ export interface ParseIssue {
   source?: SourceSpan;
   /** Whether this issue represents a hard syntax error or a recoverable warning/missing node. */
   isError: boolean;
+  /** Classification distinguishing invalid user syntax from unsupported grammar syntax. */
+  issueKind?: "invalid-syntax" | "unsupported-syntax" | "grammar-limitation";
 }
 
 /**
@@ -38,6 +40,10 @@ export interface SyntaxNode {
   childForField(name: string): SyntaxNode | undefined;
   /** Navigates to the parent syntax node, if available. */
   parent(): SyntaxNode | undefined;
+  /** Returns true if this syntax node or any descendant contains a parse error or missing token. */
+  containsSyntaxError?(): boolean;
+  /** Returns true if this syntax node represents an omitted/missing token inserted during recovery. */
+  isMissingToken?(): boolean;
 }
 
 /**

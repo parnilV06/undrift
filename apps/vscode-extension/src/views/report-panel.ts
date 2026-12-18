@@ -25,7 +25,9 @@ import type {
 import type { DiagnosticFindingSource } from "../diagnostics";
 import type { FixProposalService } from "../fixes/fix-service";
 import type { ExtensionLogger } from "../logging/output-channel";
+import { filterPresentedFindings } from "../workspace";
 import { openFindingLocation, type VerificationState } from "./findings-tree";
+import { resolveLocationRole } from "./location-role";
 import { type BrandLogoUris, DEFAULT_BRAND_LOGO_URIS } from "./overview-view";
 
 export { type BrandLogoUris, DEFAULT_BRAND_LOGO_URIS } from "./overview-view";
@@ -38,9 +40,11 @@ export interface ReportViewModel {
   readonly workspaceLabel: string;
   readonly status: VerificationState;
   readonly timestamp?: string;
+  readonly lastScanAttemptTimestamp?: string;
   readonly statusMessage?: string;
   readonly findings: readonly DiagnosticFindingSource[];
   readonly provisionalFindings?: readonly DiagnosticFindingSource[];
+  readonly hiddenExcludedTestCount?: number;
   readonly history: readonly FindingLifecycleEvent[];
   readonly warnings: readonly AnalysisWarning[];
   readonly coverage?: AnalysisCoverageSummary;
@@ -83,9 +87,13 @@ interface WorkspaceReportState {
   workspaceId: WorkspaceId;
   status: VerificationState;
   timestamp?: string;
+  lastScanAttemptTimestamp?: string;
   message?: string;
   findings: readonly DiagnosticFindingSource[];
+  rawFindings?: readonly DiagnosticFindingSource[];
   provisionalFindings?: readonly DiagnosticFindingSource[];
+  rawProvisionalFindings?: readonly DiagnosticFindingSource[];
+  hiddenExcludedTestCount?: number;
   history: readonly FindingLifecycleEvent[];
   warnings: readonly AnalysisWarning[];
   coverage?: AnalysisCoverageSummary;
@@ -1047,7 +1055,26 @@ export function renderReportHtml(
         <span>Workspace: <strong>${escapeHtml(model.workspaceLabel)}</strong></span>
         <span>•</span>
         ${renderStatusBadge(model.status)}
-        ${model.timestamp ? `<span>•</span><span>Analyzed: <strong>${escapeHtml(formatTimestamp(model.timestamp))}</strong></span>` : ""}
+        ${
+          model.timestamp
+            ? `<span>•</span><span>${
+                model.status === "analysis-incomplete" ||
+                model.status === "analysis-failed" ||
+                model.status === "analysis-cancelled" ||
+                model.status === "last-known"
+                  ? "Last Complete Snapshot"
+                  : "Analyzed"
+              }: <strong>${escapeHtml(formatTimestamp(model.timestamp))}</strong></span>`
+            : ""
+        }
+        ${
+          model.lastScanAttemptTimestamp &&
+          (model.status === "analysis-incomplete" ||
+            model.status === "analysis-failed" ||
+            model.status === "analysis-cancelled")
+            ? `<span>•</span><span>Latest Attempt: <strong>${escapeHtml(formatTimestamp(model.lastScanAttemptTimestamp))}</strong></span>`
+            : ""
+        }
       </div>
     </div>
     <div class="header-actions">
@@ -1136,10 +1163,25 @@ export function renderReportHtml(
   }
 
   ${
+    (model.hiddenExcludedTestCount ?? 0) > 0
+      ? `
+  <div class="banner banner-info" style="margin-bottom: 16px;">
+    <div>
+      <strong>Test Findings Hidden:</strong> ${model.hiddenExcludedTestCount} test-file finding${model.hiddenExcludedTestCount === 1 ? "" : "s"} from the retained snapshot are excluded from active view because <code>undrift.analysis.includeTests</code> is disabled (saved snapshot unchanged).
+    </div>
+  </div>`
+      : ""
+  }
+
+  ${
     activeDriftFindings.length > 0
       ? `
   <div class="section-title">
-    <span>Detected Drift Findings (${activeDriftFindings.length})</span>
+    <span>${
+      model.status === "analysis-incomplete"
+        ? `Retained Drift Findings from Last Complete Snapshot (${activeDriftFindings.length})`
+        : `Detected Drift Findings (${activeDriftFindings.length})`
+    }</span>
   </div>
   <div class="findings-list">
     ${activeDriftFindings
@@ -1149,7 +1191,12 @@ export function renderReportHtml(
           historyByFinding.get(finding.id) ?? [],
           model.targetFindingId === finding.id,
           model.proposalsByFinding?.get(finding.id) ?? [],
-          model.targetProposalId
+          model.targetProposalId,
+          false,
+          model.status === "analysis-incomplete" ||
+            model.status === "last-known" ||
+            model.status === "analysis-failed" ||
+            model.status === "analysis-cancelled"
         )
       )
       .join("")}
@@ -1174,7 +1221,12 @@ export function renderReportHtml(
           historyByFinding.get(finding.id) ?? [],
           model.targetFindingId === finding.id,
           model.proposalsByFinding?.get(finding.id) ?? [],
-          model.targetProposalId
+          model.targetProposalId,
+          false,
+          model.status === "analysis-incomplete" ||
+            model.status === "last-known" ||
+            model.status === "analysis-failed" ||
+            model.status === "analysis-cancelled"
         )
       )
       .join("")}
@@ -1405,7 +1457,8 @@ function renderFindingCard(
   isTarget: boolean,
   proposals: readonly FixProposal[] = [],
   targetProposalId?: string,
-  isProvisional = false
+  isProvisional = false,
+  isFromPriorSnapshot = false
 ): string {
   const severityClass =
     finding.severity === "error"
@@ -1430,7 +1483,9 @@ function renderFindingCard(
           ${
             isProvisional
               ? '<span class="badge badge-warning">Provisional — Incomplete Scan</span>'
-              : ""
+              : isFromPriorSnapshot
+                ? '<span class="badge badge-stale">From Prior Complete Snapshot</span>'
+                : ""
           }
           ${
             finding.evidenceStrength
@@ -1474,7 +1529,9 @@ function renderFindingCard(
       locations.length > 0
         ? `
     <div class="locations-list">
-      ${locations.map((loc, idx) => renderLocationRow(loc, idx, locations.length)).join("")}
+      ${locations
+        .map((loc, idx) => renderLocationRow(loc, idx, locations.length, finding.ruleId))
+        .join("")}
     </div>`
         : ""
     }
@@ -1804,9 +1861,13 @@ function renderProposalCard(proposal: FixProposal, isTarget: boolean): string {
   </div>`;
 }
 
-function renderLocationRow(span: SourceSpan, index: number, total: number): string {
-  const role =
-    total >= 2 ? (index === 0 ? "Consumer" : index === 1 ? "Provider" : "Location") : "Location";
+function renderLocationRow(
+  span: SourceSpan,
+  index: number,
+  total: number,
+  ruleId?: string
+): string {
+  const roleInfo = resolveLocationRole(span, index, total, ruleId);
 
   const baseName = extractBaseName(span.uri);
   const line = span.start ? span.start.line + 1 : 1;
@@ -1816,7 +1877,7 @@ function renderLocationRow(span: SourceSpan, index: number, total: number): stri
   return `
   <div class="location-row">
     <div class="location-info">
-      <span class="location-role">${escapeHtml(role)}:</span>
+      <span class="location-role">${escapeHtml(roleInfo.label)}:</span>
       <span>${escapeHtml(baseName)}:${line}:${col}</span>
     </div>
     <button type="button" class="btn-secondary btn-sm" data-action="open-location" data-span="${spanJson}">
@@ -1939,15 +2000,18 @@ export class ReportPanelManager implements vscode.Disposable {
       const snap = coordinator.getLastKnownSnapshot(wsId);
       const hist = coordinator.getLastKnownHistory(wsId) ?? [];
       if (snap) {
-        this.setWorkspaceState({
-          workspaceId: wsId,
-          status: "last-known",
-          timestamp: snap.analyzedAt ? new Date(snap.analyzedAt).toISOString() : undefined,
-          findings: snap.findings,
-          history: hist,
-          warnings: snap.coverage?.warnings ?? [],
-          coverage: snap.coverage
-        });
+        this.setWorkspaceState(
+          this.applyPresentationFilter({
+            workspaceId: wsId,
+            status: "last-known",
+            timestamp: snap.analyzedAt ? new Date(snap.analyzedAt).toISOString() : undefined,
+            findings: snap.findings,
+            rawFindings: snap.findings,
+            history: hist,
+            warnings: snap.coverage?.warnings ?? [],
+            coverage: snap.coverage
+          })
+        );
       } else {
         this.setWorkspaceState({
           workspaceId: wsId,
@@ -2090,17 +2154,20 @@ export class ReportPanelManager implements vscode.Disposable {
     this.activeWorkspaceId = wsId;
 
     if (restored.snapshot) {
-      this.setWorkspaceState({
-        workspaceId: wsId,
-        status: "last-known",
-        timestamp: restored.snapshot.analyzedAt
-          ? new Date(restored.snapshot.analyzedAt).toISOString()
-          : undefined,
-        findings: restored.snapshot.findings,
-        history: restored.history ?? [],
-        warnings: restored.snapshot.coverage?.warnings ?? [],
-        coverage: restored.snapshot.coverage
-      });
+      this.setWorkspaceState(
+        this.applyPresentationFilter({
+          workspaceId: wsId,
+          status: "last-known",
+          timestamp: restored.snapshot.analyzedAt
+            ? new Date(restored.snapshot.analyzedAt).toISOString()
+            : undefined,
+          findings: restored.snapshot.findings,
+          rawFindings: restored.snapshot.findings,
+          history: restored.history ?? [],
+          warnings: restored.snapshot.coverage?.warnings ?? [],
+          coverage: restored.snapshot.coverage
+        })
+      );
     } else {
       this.setWorkspaceState({
         workspaceId: wsId,
@@ -2146,7 +2213,7 @@ export class ReportPanelManager implements vscode.Disposable {
         if (!wsId) return;
         this.activeWorkspaceId = wsId;
 
-        const findings = outcome.result?.findings ?? [];
+        const rawFindings = outcome.result?.findings ?? [];
         const timestamp = outcome.result?.generatedAt
           ? new Date(outcome.result.generatedAt).toISOString()
           : outcome.reconciliation?.currentSnapshot?.analyzedAt
@@ -2156,15 +2223,18 @@ export class ReportPanelManager implements vscode.Disposable {
         const warnings = outcome.result?.warnings ?? [];
         const coverage = outcome.reconciliation?.currentSnapshot?.coverage;
 
-        this.setWorkspaceState({
-          workspaceId: wsId,
-          status: "freshly-verified",
-          timestamp,
-          findings,
-          history,
-          warnings,
-          coverage
-        });
+        this.setWorkspaceState(
+          this.applyPresentationFilter({
+            workspaceId: wsId,
+            status: "freshly-verified",
+            timestamp,
+            findings: rawFindings,
+            rawFindings,
+            history,
+            warnings,
+            coverage
+          })
+        );
         this.updateWebviewContent();
         return;
       }
@@ -2175,37 +2245,48 @@ export class ReportPanelManager implements vscode.Disposable {
         this.activeWorkspaceId = wsId;
 
         // INCOMPLETE ANALYSIS SAFETY:
-        // Do NOT replace the last known complete findings with partial results!
+        // Do NOT replace or mutate the last known complete snapshot!
         const prior = this.workspaceStates.get(wsId);
-        const priorFindings =
-          prior?.findings ?? this.coordinator?.getLastKnownSnapshot(wsId)?.findings ?? [];
+        const rawPriorFindings =
+          prior?.rawFindings ??
+          prior?.findings ??
+          this.coordinator?.getLastKnownSnapshot(wsId)?.findings ??
+          [];
         const priorTimestamp =
           prior?.timestamp ??
           (this.coordinator?.getLastKnownSnapshot(wsId)?.analyzedAt
             ? new Date(this.coordinator.getLastKnownSnapshot(wsId)!.analyzedAt).toISOString()
             : undefined);
+        const attemptTimestamp = outcome.result?.generatedAt
+          ? new Date(outcome.result.generatedAt).toISOString()
+          : new Date().toISOString();
         const history = prior?.history ?? this.coordinator?.getLastKnownHistory(wsId) ?? [];
         const warnings = outcome.result?.warnings ?? prior?.warnings ?? [];
 
         const currentFindings = outcome.result?.findings ?? [];
-        const provisionalFindings = currentFindings.filter(
+        const rawProvisionalFindings = currentFindings.filter(
           (f) =>
             f.category !== "analysis-limit" &&
             !f.ruleId.startsWith("UND9") &&
-            !priorFindings.some((pf) => pf.id === f.id)
+            !rawPriorFindings.some((pf) => pf.id === f.id)
         );
 
-        this.setWorkspaceState({
-          workspaceId: wsId,
-          status: "analysis-incomplete",
-          timestamp: priorTimestamp,
-          message: "Coverage incomplete; preserving last known complete analysis",
-          findings: priorFindings,
-          provisionalFindings,
-          history,
-          warnings,
-          coverage: prior?.coverage
-        });
+        this.setWorkspaceState(
+          this.applyPresentationFilter({
+            workspaceId: wsId,
+            status: "analysis-incomplete",
+            timestamp: priorTimestamp,
+            lastScanAttemptTimestamp: attemptTimestamp,
+            message: "Coverage incomplete; preserving last known complete analysis",
+            findings: rawPriorFindings,
+            rawFindings: rawPriorFindings,
+            provisionalFindings: rawProvisionalFindings,
+            rawProvisionalFindings,
+            history,
+            warnings,
+            coverage: prior?.coverage
+          })
+        );
         this.updateWebviewContent();
         return;
       }
@@ -2215,11 +2296,14 @@ export class ReportPanelManager implements vscode.Disposable {
         if (!wsId) return;
         const prior = this.workspaceStates.get(wsId);
         if (prior) {
-          this.setWorkspaceState({
-            ...prior,
-            status: "analysis-failed",
-            message: outcome.errorMessage
-          });
+          this.setWorkspaceState(
+            this.applyPresentationFilter({
+              ...prior,
+              status: "analysis-failed",
+              lastScanAttemptTimestamp: new Date().toISOString(),
+              message: outcome.errorMessage
+            })
+          );
           this.updateWebviewContent();
         }
         return;
@@ -2230,11 +2314,14 @@ export class ReportPanelManager implements vscode.Disposable {
         if (!wsId) return;
         const prior = this.workspaceStates.get(wsId);
         if (prior) {
-          this.setWorkspaceState({
-            ...prior,
-            status: "analysis-cancelled",
-            message: "Scan was cancelled"
-          });
+          this.setWorkspaceState(
+            this.applyPresentationFilter({
+              ...prior,
+              status: "analysis-cancelled",
+              lastScanAttemptTimestamp: new Date().toISOString(),
+              message: "Scan was cancelled"
+            })
+          );
           this.updateWebviewContent();
         }
         return;
@@ -2263,6 +2350,65 @@ export class ReportPanelManager implements vscode.Disposable {
       });
       this.updateWebviewContent();
     }
+  }
+
+  /**
+   * Handles explicit baseline snapshot reset without clearing lifecycle history.
+   */
+  public handleBaselineReset(workspaceId: WorkspaceId): void {
+    if (this.disposed) return;
+    const prior = this.workspaceStates.get(workspaceId);
+    this.setWorkspaceState({
+      workspaceId,
+      status: "no-analysis",
+      findings: [],
+      rawFindings: [],
+      provisionalFindings: undefined,
+      rawProvisionalFindings: undefined,
+      hiddenExcludedTestCount: 0,
+      history: prior?.history ?? this.coordinator?.getLastKnownHistory(workspaceId) ?? [],
+      warnings: []
+    });
+    this.updateWebviewContent();
+  }
+
+  /**
+   * Re-applies active presentation filters (e.g., when `includeTests` changes).
+   */
+  public refreshForConfigurationChange(): void {
+    if (this.disposed) return;
+    for (const [wsId, state] of this.workspaceStates.entries()) {
+      this.workspaceStates.set(wsId, this.applyPresentationFilter(state));
+    }
+    this.updateWebviewContent();
+  }
+
+  private isIncludeTestsActive(): boolean {
+    return typeof this.coordinator?.isIncludeTestsEnabled === "function"
+      ? this.coordinator.isIncludeTestsEnabled()
+      : false;
+  }
+
+  private applyPresentationFilter(state: WorkspaceReportState): WorkspaceReportState {
+    const includeTests = this.isIncludeTestsActive();
+    const rawFindings = state.rawFindings ?? state.findings;
+    const rawProvisional = state.rawProvisionalFindings ?? state.provisionalFindings;
+    const filteredFindings = filterPresentedFindings(rawFindings, includeTests);
+    const filteredProvisional = rawProvisional
+      ? filterPresentedFindings(rawProvisional, includeTests)
+      : undefined;
+    const hiddenExcludedTestCount =
+      Math.max(0, rawFindings.length - filteredFindings.length) +
+      Math.max(0, (rawProvisional?.length ?? 0) - (filteredProvisional?.length ?? 0));
+
+    return {
+      ...state,
+      rawFindings,
+      findings: filteredFindings,
+      rawProvisionalFindings: rawProvisional,
+      provisionalFindings: filteredProvisional,
+      hiddenExcludedTestCount
+    };
   }
 
   /**
@@ -2304,9 +2450,11 @@ export class ReportPanelManager implements vscode.Disposable {
       workspaceLabel: state?.workspaceId ? String(state.workspaceId) : "UNDRIFT Workspace",
       status: state?.status ?? "no-analysis",
       timestamp: state?.timestamp,
+      lastScanAttemptTimestamp: state?.lastScanAttemptTimestamp,
       statusMessage: state?.message,
       findings: state?.findings ?? [],
       provisionalFindings: state?.provisionalFindings,
+      hiddenExcludedTestCount: state?.hiddenExcludedTestCount,
       history: state?.history ?? [],
       warnings: state?.warnings ?? [],
       coverage: state?.coverage,

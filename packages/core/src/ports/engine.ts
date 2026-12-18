@@ -9,6 +9,7 @@ import type {
   AnalysisCoverageSummary,
   DocumentUri,
   SourceDocument,
+  WorkspaceEnvironmentSummary,
   WorkspaceId
 } from "../domain/types";
 import type { LanguageAnalyzerPort } from "./analyzer";
@@ -56,6 +57,30 @@ export interface AnalysisRequest {
   generation: number;
   /** In-memory snapshot of source documents participating in this analysis. */
   documents: SourceDocument[];
+  /**
+   * In-memory snapshots of workspace configuration files (Vite config, `.env*` files,
+   * `package.json`) used for project-aware environment variable resolution.
+   * These files are never parsed as source documents and their contents are never persisted.
+   */
+  configurationFiles?: SourceDocument[];
+  /**
+   * Optional explicit Vite analysis mode (for example "development", "production",
+   * or "staging"). Overrides package-script/default mode selection when provided.
+   */
+  environmentMode?: string;
+  /**
+   * Optional explicitly supplied process environment values for the selected target.
+   * Only values provided here are trusted; the extension host `process.env` is never used
+   * as an implicit substitute for the project's Vite process environment.
+   */
+  environmentOverrides?: {
+    readonly processEnv?: Readonly<Record<string, string>>;
+  };
+  /**
+   * True when one or more configuration files could not be read, making absence claims
+   * about the project environment unsafe.
+   */
+  configurationFilesIncomplete?: boolean;
   /** Resolved configuration controlling analyzer and rule behavior. */
   config: ResolvedUndriftConfig;
   /** Optional subset of document URIs that changed since previous generation. */
@@ -87,6 +112,8 @@ export interface AnalysisResult {
   warnings: AnalysisWarning[];
   /** Quantitative execution metrics and observation counts. */
   statistics: AnalysisStatistics;
+  /** Value-free summary of workspace environment resolution (selected Vite mode, files). */
+  environmentStatus?: WorkspaceEnvironmentSummary;
 }
 
 /**

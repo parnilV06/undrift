@@ -134,6 +134,21 @@ export interface ResponseShapeObservation {
 export interface EndpointObservation {
   method: ObservedValue<HttpMethod>;
   path: ObservedValue<RoutePattern>;
+  /**
+   * Independently observed path component before base-URL composition when the base URL
+   * is dynamic, unknown, or inferred separately.
+   */
+  relativePath?: ObservedValue<RoutePattern>;
+  /**
+   * Preserves the provenance/resolution state of any composed base URL prefix separately
+   * from the relative route path.
+   */
+  baseUrlState?: "known" | "resolved" | "inferred" | "dynamic" | "unknown";
+  /**
+   * Preserves an unverified fallback route candidate separately when the effective base URL
+   * relies on a runtime fallback (e.g. `import.meta.env.VITE_API_BASE ?? "/api/v1"`).
+   */
+  fallbackCandidate?: ObservedValue<RoutePattern>;
   request?: RequestShapeObservation;
   responses?: ResponseShapeObservation[];
 }
@@ -159,4 +174,5 @@ export interface ApiObservation {
   snapshot: SourceSnapshotRef;
   endpoint: EndpointObservation;
   limitations: AnalysisWarning[];
+  sourceScope?: "production" | "test";
 }

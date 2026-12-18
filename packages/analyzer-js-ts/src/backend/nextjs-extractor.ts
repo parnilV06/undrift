@@ -206,10 +206,15 @@ export interface NextJsExtractionResult {
 /**
  * Traverses syntax node tree recursively using pre-order depth-first search.
  */
-function walkTree(node: SyntaxNode, visitor: (node: SyntaxNode) => void): void {
-  visitor(node);
+function walkTree(node: SyntaxNode, visitor: (node: SyntaxNode) => void, isRoot = true): void {
+  if (!isRoot && (node.kind === "ERROR" || node.isMissingToken?.())) {
+    return;
+  }
+  if (!isRoot || node.kind !== "ERROR") {
+    visitor(node);
+  }
   for (const child of node.namedChildren()) {
-    walkTree(child, visitor);
+    walkTree(child, visitor, false);
   }
 }
 
@@ -232,7 +237,7 @@ function extractAppRouterMethods(
   }
 
   for (const topNode of parsed.root.namedChildren()) {
-    if (topNode.kind !== "export_statement") {
+    if (topNode.kind === "ERROR" || topNode.isMissingToken?.() || topNode.kind !== "export_statement") {
       continue;
     }
 
@@ -243,7 +248,12 @@ function extractAppRouterMethods(
       (decl.kind === "function_declaration" || decl.kind === "generator_function_declaration")
     ) {
       const nameNode = decl.childForField("name");
-      if (nameNode) {
+      const paramsNode = decl.childForField("parameters");
+      if (
+        nameNode &&
+        !nameNode.containsSyntaxError?.() &&
+        (!paramsNode || !paramsNode.containsSyntaxError?.())
+      ) {
         const nameUpper = nameNode.text().toUpperCase();
         if (VALID_HTTP_METHODS.has(nameUpper)) {
           const span = mapper.toSourceSpanFromUtf16(
@@ -541,7 +551,7 @@ export function extractNextJsObservations(
         languageId: document.languageId,
         framework: "nextjs",
         extractorId: "nextjs-extractor",
-        source: [span],
+        source: [{ ...span, role: "provider" }],
         snapshot: {
           uri: document.uri,
           contentHash: document.contentHash
@@ -613,7 +623,7 @@ export function extractNextJsObservations(
         languageId: document.languageId,
         framework: "nextjs",
         extractorId: "nextjs-extractor",
-        source: [span],
+        source: [{ ...span, role: "provider" }],
         snapshot: {
           uri: document.uri,
           contentHash: document.contentHash

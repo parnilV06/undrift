@@ -35,6 +35,12 @@ export interface ByteRange {
 }
 
 /**
+ * Architectural role of a source location associated with an observation or finding.
+ */
+export type SourceLocationRole =
+  "consumer" | "consumer-wrapper" | "consumer-helper" | "provider" | "provider-mount" | "related";
+
+/**
  * Source span locating a construct within a specific document snapshot.
  * Carries both UTF-16 character/line positions and optional parser-native byte offsets.
  */
@@ -45,6 +51,15 @@ export interface SourceSpan {
   end: Position;
   /** Optional parser-native byte offsets for internal mapping/debugging. */
   byteRange?: ByteRange;
+  /** Optional explicit architectural role of this source location. */
+  role?: SourceLocationRole;
+}
+
+/**
+ * Returns a copy of the source span carrying its existing explicit role, or `fallbackRole` if unset.
+ */
+export function withLocationRole(span: SourceSpan, fallbackRole: SourceLocationRole): SourceSpan {
+  return span.role ? span : { ...span, role: fallbackRole };
 }
 
 /**
