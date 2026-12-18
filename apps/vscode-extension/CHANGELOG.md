@@ -6,6 +6,57 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [1.1.0] - Unreleased
+
+### Added
+
+- **Workspace-Aware Vite Environment Resolution**
+  - Discovers active Vite environment files (`.env`, `.env.local`, `.env.<mode>`, `.env.<mode>.local`) and statically reads supported `vite.config.*` `mode`, `envDir`, and `envPrefix` settings.
+  - Resolves supported environment lookups with value-free provenance in analysis results. Environment values are kept in memory and are not written to snapshots or reports.
+  - `.env.example`, `.env.sample`, and `.env.template` files are ignored.
+
+- **New Settings**
+  - `undrift.analysis.includeTests` controls whether recognized test files are included in analysis. Excluded test findings stay hidden from active views without changing saved snapshots.
+  - `undrift.analysis.viteMode` sets an explicit Vite mode for workspace environment resolution.
+
+- **Configuration Monitoring**
+  - Changes to `.env*`, `vite.config.*`, and `package.json` trigger re-analysis.
+
+- **Evidence and Coverage Reporting**
+  - Resolved workspace environment values, explicit static fallbacks, and unresolved environment lookups are reported with explicit evidence and completeness status.
+
+### Changed
+
+- **Improved Fetch Wrapper Resolution**
+  - Shared 1-hop Fetch wrappers now extract callsites in the wrapper's defining module and in importing modules, without duplicating the wrapper's internal `fetch` call.
+  - Wrapper base URL resolution preserves uncertainty instead of silently using an empty prefix.
+
+- **Improved Static Endpoint and Route Resolution**
+  - Improved Fetch and Axios base URL composition for static templates, environment fallbacks, shared constants, cross-module Axios clients, request-level `baseURL` overrides, object-spread precedence, and absolute URLs.
+  - Improved Express mounted router prefix resolution, including static constant prefixes and nested router chains.
+  - Improved Next.js dynamic route normalization and parser recovery around localized syntax errors while keeping coverage incomplete.
+
+- **Conservative Matching and Diagnostics**
+  - Unresolved base URLs and incomplete scans do not produce absence-based findings (`UND100`, `UND110`, `UND130`).
+  - Environment fallback expressions (`??` and `||`) preserve JavaScript semantics and explicit uncertainty.
+  - Unsupported grammar constructs are separated from invalid source syntax.
+
+- Extension metadata updated to version `1.1.0`.
+
+### Fixed
+
+- Same-module Fetch wrapper callsites were skipped, causing missing consumer observations and false `UND110` findings.
+- Malformed or truncated route calls are no longer extracted as valid contracts.
+
+### Known Limitations
+
+- Dynamic URL values that cannot be resolved statically remain uncertain. Client response provenance is not modeled, so external presigned-storage destinations returned by a backend response are not classified automatically.
+- Static extraction does not establish runtime reachability.
+- Incomplete analysis coverage can prevent completeness-dependent findings from being emitted.
+- Supported languages and frameworks remain bounded to the documented JavaScript/TypeScript, Fetch/Axios, Express, and Next.js patterns.
+
+---
+
 ## [1.0.0] - Initial Release
 
 ### Added

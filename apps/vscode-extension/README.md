@@ -2,153 +2,161 @@
 
 Live frontend-backend API contract drift detection inside Visual Studio Code.
 
-UNDRIFT analyzes your frontend API calls and backend route handlers in real time, detecting mismatched endpoints, incompatible HTTP methods, missing route parameters, and payload divergence directly as you write code — before bugs reach production or CI.
+UNDRIFT statically analyzes frontend API calls and backend route handlers in JavaScript and TypeScript workspaces. It reports route, HTTP method, request shape, and response shape mismatches with source-linked evidence directly in the editor.
+
+UNDRIFT does not execute your application, run your build, or send source code to a hosted service.
 
 ---
 
-## Why UNDRIFT?
+## What UNDRIFT Does
 
-In modern full-stack web development, frontend client requests (`fetch`, `axios`) and backend server routes (Express, Next.js) constantly evolve. When an API route changes or a payload schema shifts, frontend calls frequently break silently due to contract drift.
-
-UNDRIFT bridges this divide right inside your editor:
-
-- **Zero build or server execution required:** Operates entirely via static analysis powered by WebAssembly-based Tree-sitter parsers.
-- **Continuous and live:** Automatically analyzes your workspace on startup, tracks file changes, and monitors unsaved editor buffers in real time.
-- **Evidence-backed:** Pinpoints the exact source lines of both the consumer and the provider with actionable explanations and automated Quick Fixes.
-
----
-
-## Features
-
-### 1. Continuous Workspace Analysis & Live Monitoring
-
-- Automatically scans your workspace when opened.
-- Monitors document edits with an intelligent debounce scheduler (`undrift.analysis.debounceMs`).
-- Inspects unsaved editor buffers as you type, detecting newly introduced drift and automatically clearing resolved findings the moment compatibility is restored.
-
-### 2. Deep API Contract Observation
-
-- **Frontend Observation:** Extracts HTTP method, target route template, query parameters, URL parameters, request body schemas, and response expectations from client calls.
-- **Backend Observation:** Extracts HTTP route declarations, nested router prefixes, route parameters, request body validation schemas, and handler responses.
-
-### 3. Deterministic Drift Detection
-
-Evaluates contract pairs against deterministic rules:
-
-- **Missing Provider:** A frontend consumer targets an endpoint or route pattern that does not exist in the backend.
-- **Method Mismatch:** A consumer sends a request (e.g., `POST`) to a route registered for a different HTTP method (e.g., `GET`).
-- **Route Parameter Incompatibility:** Missing or mismatched dynamic route segments (e.g., `/api/users/:id`).
-- **Payload & Response Shape Drift:** Divergence between sent request bodies or expected response properties and provider definitions.
-
-### 4. In-Editor Diagnostics, Hovers & Quick Fixes
-
-- **Editor Squiggles:** Highlights drifted calls directly at the offending source location.
-- **Detailed Hovers:** Explains why the contract drifted, referencing the corresponding provider or consumer definition.
-- **Quick Fixes:** Provides one-click automated code actions to align route paths, adjust HTTP methods, or update parameters.
-
-### 5. Dedicated Workbench Integration
-
-- **Activity Bar Icon:** Dedicated UNDRIFT icon in the VS Code Activity Bar with a live badge showing active drift count.
-- **Sidebar Overview:** Persistent sidebar panel showing workspace health status, findings summary, and fast navigation.
-- **Full Integration Report:** Rich, theme-aware editor panel (`UNDRIFT: Show Integration Report`) visualizing full consumer-provider topology, drift status, and historical reconciliation.
+- Parses supported JavaScript, TypeScript, JSX, and TSX files with bundled Tree-sitter WebAssembly grammars.
+- Extracts frontend API calls from supported `fetch()` and Axios patterns, including supported 1-hop Fetch wrappers and cross-module Axios clients.
+- Extracts backend routes from supported Express route declarations and Next.js App Router/Pages Router patterns.
+- Resolves workspace Vite environment files through supported static `vite.config.*` inspection (`mode`, `envDir`, `envPrefix`) and keeps unresolved values explicitly uncertain.
+- Compares normalized contracts with deterministic rules and reports findings as diagnostics, in the Findings view, and in the Integration Report.
+- Monitors supported editor and workspace changes, re-analyzes the workspace, and reconciles resolved findings.
 
 ---
 
-## Supported Technologies
+## Installation
 
-| Layer                  | Framework / Library                                    | Supported Capabilities                                                                   |
-| ---------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
-| **Frontend Consumers** | **Fetch API** (`fetch()`)                              | Route URLs, method options, request headers, JSON body payloads                          |
-|                        | **Axios** (`axios.get`, `axios.post`, `axios()`, etc.) | Direct method calls, URL parameters, request configurations                              |
-|                        | **Next.js Client Data Fetching**                       | Client components, route calls                                                           |
-| **Backend Providers**  | **Express.js** (`app.*`, `express.Router()`)           | Route handlers, method verbs, router mounting prefixes, dynamic parameters               |
-|                        | **Next.js Route Handlers** (App Router)                | HTTP method exports (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`) in `route.ts` / `route.js` |
-|                        | **Next.js API Routes** (Pages Router)                  | Default export handlers in `pages/api/**`                                                |
-| **Languages**          | **TypeScript & JavaScript**                            | `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`                                             |
+### VS Code Marketplace
 
-### Scope & Extraction Boundaries
-
-- Supported patterns rely on static syntactic and local reference dataflow analysis.
-- Calls constructed using dynamic runtime string evaluation (e.g., `fetch(window.myCustomUrlBuilder())`) or heavily abstracted custom HTTP wrapper libraries without recognizable signatures are flagged as limitations or unobserved.
-
----
-
-## Getting Started
-
-### Installation
-
-Once published to the Visual Studio Code Marketplace:
-
-1. Open Visual Studio Code.
-2. Press `Ctrl+P` (or `Cmd+P` on macOS) and type:
-   ```
-   ext install ParnilVyawahare.undrift
-   ```
-3. Alternatively, search for **UNDRIFT** in the Extensions view (`Ctrl+Shift+X` / `Cmd+Shift+X`).
-
-To install a release package manually:
+Search for **UNDRIFT** in the Extensions view, or run:
 
 ```bash
-code --install-extension ParnilVyawahare.undrift-1.0.0.vsix
+code --install-extension ParnilVyawahare.undrift
 ```
 
-### Usage
+[UNDRIFT on VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=ParnilVyawahare.undrift)
 
-1. Open any workspace containing JavaScript or TypeScript frontend and backend code.
-2. UNDRIFT will automatically trigger an initial workspace scan upon startup.
-3. Click the **UNDRIFT** icon in the Activity Bar to open the Sidebar Overview and inspect active findings.
-4. As you write or edit API endpoints, diagnostics will update live in the editor.
-5. Use `Ctrl+.` (or `Cmd+.` on macOS) on any highlighted drift diagnostic to preview and apply available Quick Fixes.
+### Open VSX
+
+Install from [UNDRIFT on Open VSX](https://open-vsx.org/extension/ParnilVyawahare/undrift).
+
+### Manual VSIX
+
+```bash
+code --install-extension ParnilVyawahare.undrift-1.1.0.vsix
+```
+
+Requires VS Code `>=1.100.0`.
 
 ---
 
-## Available Commands
+## Usage
 
-Access these commands from the VS Code Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`):
+1. Open a workspace containing JavaScript or TypeScript frontend and backend code.
+2. UNDRIFT runs the configured startup analysis when the workspace opens.
+3. Open the **UNDRIFT** Activity Bar view to inspect findings and analysis status.
+4. Edit API calls or route handlers. Diagnostics update after the configured debounce interval, including for unsaved editor buffers.
+5. Open the **UNDRIFT: Show Integration Report** command for a workspace report with evidence and guidance.
 
-| Command Title                                      | Identifier               | Description                                                       |
-| -------------------------------------------------- | ------------------------ | ----------------------------------------------------------------- |
-| **UNDRIFT: Scan Workspace**                        | `undrift.scanWorkspace`  | Triggers a full workspace re-scan across all supported files.     |
-| **UNDRIFT: Show Integration Report**               | `undrift.showReport`     | Opens the full-page theme-aware Integration Report.               |
-| **UNDRIFT: Refresh Analysis**                      | `undrift.refresh`        | Re-evaluates observed contracts and refreshes diagnostics.        |
-| **UNDRIFT: Explain Finding**                       | `undrift.explainFinding` | Shows detailed diagnostic explanation for a selected finding.     |
-| **UNDRIFT: Reset Drift History**                   | `undrift.resetHistory`   | Resets historical drift reconciliation records for the workspace. |
-| **UNDRIFT: Clear In-Memory Workspace State Cache** | `undrift.clearCache`     | Flushes cached parse trees and in-memory analysis snapshots.      |
+---
+
+## Supported Analysis Patterns
+
+### Consumer patterns
+
+- Standard `fetch()` calls with static routes, supported methods, and statically discoverable request bodies.
+- Shared 1-hop Fetch wrappers, including callsites in the defining module and in importing modules.
+- Axios method calls, `axios.create({ baseURL })`, `axios(config)`, `client.request(config)`, request-level `{ baseURL }` overrides, and bounded cross-module client resolution.
+- Static base URL expressions, template composition, trailing-slash sanitizers, environment fallbacks (`import.meta.env.X ?? "/api/v1"`), and supported workspace Vite environment lookup.
+
+### Provider patterns
+
+- Express `app.<method>()` and `router.<method>()` route declarations, including supported mounted router prefixes and dynamic route segments.
+- Express `res.json(...)` and `res.status(...).json(...)` response shapes.
+- Next.js App Router route handlers in supported `app/**/route.ts` patterns.
+- Next.js Pages Router API routes in bounded `pages/api/**` patterns.
+
+### Workspace environment resolution
+
+UNDRIFT discovers active `.env`, `.env.local`, `.env.<mode>`, and `.env.<mode>.local` files, `vite.config.*`, and package manifests. It statically reads `mode`, `envDir`, and `envPrefix`. Template files such as `.env.example` are ignored. Environment values are kept in memory and are not written to snapshots, diagnostics, or reports.
+
+### Scope boundaries
+
+- Supported patterns use static syntax and bounded local/cross-file resolution. The analyzer does not execute application code.
+- Supported languages are JavaScript and TypeScript (`.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`).
+- Unsupported or unresolved expressions remain explicitly uncertain and can affect analysis coverage.
 
 ---
 
 ## Configuration
 
-UNDRIFT provides the following configurable settings under `undrift.analysis.*`:
+UNDRIFT provides settings under `undrift.analysis.*`:
+
+| Setting | Type | Default | Description |
+|---|---|---:|---|
+| `undrift.analysis.autoRun` | `boolean` | `true` | Run background analysis when relevant files are edited, created, or deleted. |
+| `undrift.analysis.debounceMs` | `number` | `800` | Debounce delay in milliseconds before scheduled analysis runs. Supported range: `100`–`5000`. |
+| `undrift.analysis.runOnStartup` | `boolean` | `true` | Run an initial workspace analysis when a workspace opens. |
+| `undrift.analysis.includeTests` | `boolean` | `false` | Include recognized test files (`**/tests/**`, `**/__tests__/**`, `*.test.*`, `*.spec.*`) in analysis. Test observations are marked separately. |
+| `undrift.analysis.viteMode` | `string` | `""` | Optional explicit Vite mode for workspace environment resolution (for example `development` or `production`). Leave empty to derive the mode from package scripts (default: `development`). |
+
+Example `settings.json`:
 
 ```json
 {
-  // Automatically run background drift analysis when files are edited, created, or deleted.
   "undrift.analysis.autoRun": true,
-
-  // Debounce delay in milliseconds before triggering background analysis following document changes.
-  // Minimum: 100 ms, Maximum: 5000 ms.
   "undrift.analysis.debounceMs": 800,
-
-  // Automatically run an initial drift analysis when a workspace is opened.
-  "undrift.analysis.runOnStartup": true
+  "undrift.analysis.runOnStartup": true,
+  "undrift.analysis.includeTests": false,
+  "undrift.analysis.viteMode": ""
 }
 ```
 
 ---
 
-## Limitations
+## Diagnostics and Findings
 
-- **Dynamic URLs:** Fully dynamic runtime route strings that cannot be resolved statically are reported as unobserved or flagged via limitation rules.
-- **Backend Frameworks:** Phase 1 focuses on Express.js and Next.js (App Router & Pages Router). Other backend ecosystems (e.g., Fastify, NestJS, Python Flask/FastAPI, Go Gin) are scheduled for future releases.
-- **Database / ORM Drift:** UNDRIFT is dedicated to HTTP API contract compatibility between frontend consumers and backend providers; database schema migration drift is outside the scope of this extension.
+UNDRIFT reports deterministic findings and analysis limitations:
+
+- `UND100` — missing provider. Requires a complete backend scan and a known consumer route.
+- `UND110` — provider with no known consumer in scope. Informational; requires a complete consumer scan.
+- `UND120` — HTTP method conflict on a matching route.
+- `UND130` — suspected route mismatch for a conservative single-segment difference.
+- `UND200`–`UND220` — request shape mismatch, type mismatch, or nullability conflict.
+- `UND300`–`UND330` — response shape mismatch, type mismatch, optionality conflict, or shape limitation.
+- `UND900`–`UND920` — unsupported pattern, unresolved reference, parse error, or incomplete analysis scope.
+
+Findings include source locations, evidence, and guidance in hover text and the Integration Report. Quick Fix proposals are available only for supported mechanical cases and must be reviewed before use. UNDRIFT does not silently rewrite application code.
 
 ---
 
-## Documentation & Community Links
+## Commands
 
-- **Landing Page & Overview:** [https://undrift.pages.dev/](https://undrift.pages.dev/)
+| Command | Identifier | Description |
+|---|---|---|
+| **UNDRIFT: Scan Workspace** | `undrift.scanWorkspace` | Run a full workspace scan. |
+| **UNDRIFT: Show Integration Report** | `undrift.showReport` | Open the theme-aware Integration Report. |
+| **UNDRIFT: Refresh Analysis** | `undrift.refresh` | Re-run analysis and refresh diagnostics. |
+| **UNDRIFT: Explain Finding** | `undrift.explainFinding` | Show the explanation for a selected finding. |
+| **UNDRIFT: Reset Drift History** | `undrift.resetHistory` | Reset finding history for the workspace. |
+| **UNDRIFT: Clear In-Memory Workspace State Cache** | `undrift.clearCache` | Clear cached parse and analysis state. |
+| **UNDRIFT: Reset Baseline Snapshot & Re-scan** | `undrift.resetBaseline` | Reset the saved baseline snapshot and scan again. |
+
+---
+
+## Known Limitations
+
+- **Dynamic URLs:** URL values that depend on runtime computation cannot be resolved statically and remain uncertain.
+- **External storage uploads:** Client response provenance is not modeled. An external presigned-storage upload URL returned by a backend response is not classified automatically, so the upload callsite can remain a completeness-affecting warning.
+- **No runtime reachability:** Static extraction does not prove that a route or helper is called at runtime. Declared but unused helpers can still be extracted.
+- **Coverage gating:** Incomplete analysis coverage can prevent completeness-dependent findings from being emitted.
+- **Bounded framework support:** The current release supports supported Fetch, Axios, Express, and Next.js patterns. Fastify, NestJS, Koa, Python, Go, and other stacks are not supported.
+- **Bounded environment resolution:** Deployment-only environment variables, unsupported dynamic Vite config expressions, and the extension host `process.env` are not used implicitly.
+- **No AI resolution:** Automatic AI-based fixes are not part of this release.
+- **Out of scope:** Database, ORM, and schema migration drift are outside UNDRIFT's scope.
+
+---
+
+## Links
+
+- **VS Code Marketplace:** [ParnilVyawahare.undrift](https://marketplace.visualstudio.com/items?itemName=ParnilVyawahare.undrift)
+- **Open VSX:** [ParnilVyawahare.undrift](https://open-vsx.org/extension/ParnilVyawahare/undrift)
 - **Documentation:** [https://undrift.pages.dev/docs](https://undrift.pages.dev/docs)
 - **Source Repository:** [https://github.com/parnilV06/undrift](https://github.com/parnilV06/undrift)
 - **Issue Tracker:** [https://github.com/parnilV06/undrift/issues](https://github.com/parnilV06/undrift/issues)
-- **License:** GNU General Public License v3.0 ([GPL-3.0-only](LICENSE.md))
+- **License:** GNU General Public License v3.0 only ([GPL-3.0-only](LICENSE.md))
