@@ -25,6 +25,8 @@ import type {
 import { PositionMapper } from "@undrift/parser-tree-sitter";
 import {
   ExpressMountRegistry,
+  collectExpressBindings,
+  type ExpressBindingsResult,
   type ExpressMountInfo,
   combineRoutePaths
 } from "./express-mount-resolver";
@@ -42,6 +44,7 @@ const VALID_EXPRESS_METHODS: ReadonlyMap<string, HttpMethod> = new Map([
 interface ExpressCallMatch {
   matched: boolean;
   receiver: string;
+  receiverKind?: "express-app" | "express-router" | "legacy";
   methodName: string;
   httpMethod?: HttpMethod;
   isDynamicMethod?: boolean;
@@ -51,11 +54,55 @@ interface ExpressCallMatch {
 }
 
 /**
+ * Resolves an identifier receiver against declaration-based Express bindings,
+ * falling back cleanly to legacy undeclared names ('app', 'router', 'server')
+ * while never overriding known non-Express declarations or imports.
+ */
+function resolveIdentifierReceiver(
+  name: string,
+  expressBindings?: ExpressBindingsResult
+): { receiver: string; receiverKind: "express-app" | "express-router" | "legacy" } | undefined {
+  if (expressBindings) {
+    const declared = expressBindings.bindings.get(name);
+    if (declared === "express-app") {
+      return { receiver: name, receiverKind: "express-app" };
+    }
+    if (declared === "express-router") {
+      return { receiver: name, receiverKind: "express-router" };
+    }
+    if (declared === "non-express") {
+      return undefined;
+    }
+    if (expressBindings.nonExpressImports.has(name)) {
+      return undefined;
+    }
+  }
+
+  if (name === "app") {
+    return { receiver: name, receiverKind: "express-app" };
+  }
+  if (name === "router") {
+    return { receiver: name, receiverKind: "express-router" };
+  }
+  if (name === "server") {
+    return { receiver: name, receiverKind: "legacy" };
+  }
+  return undefined;
+}
+
+/**
  * Traces a call expression chain to locate an originating router.route(path) or app.route(path) call.
  */
 function findRouteCall(
-  callExpr: SyntaxNode
-): { receiver: string; pathNode?: SyntaxNode } | undefined {
+  callExpr: SyntaxNode,
+  expressBindings?: ExpressBindingsResult
+):
+  | {
+      receiver: string;
+      receiverKind: "express-app" | "express-router" | "legacy";
+      pathNode?: SyntaxNode;
+    }
+  | undefined {
   const fn = callExpr.childForField("function") ?? callExpr.namedChildren()[0];
   if (!fn || fn.kind !== "member_expression") {
     return undefined;
@@ -66,31 +113,36 @@ function findRouteCall(
     return undefined;
   }
 
-  // Case A: Root route() call e.g. router.route('/api/posts')
+  // Case A: Root route() call e.g. router.route('/api/posts') or customRouter.route('/api/posts')
   if (prop.text() === "route") {
-    let receiver = "";
+    let resolved:
+      { receiver: string; receiverKind: "express-app" | "express-router" | "legacy" } | undefined;
     if (obj.kind === "identifier") {
-      const name = obj.text();
-      if (name === "router" || name === "app" || name === "server") {
-        receiver = name;
-      }
+      resolved = resolveIdentifierReceiver(obj.text(), expressBindings);
     } else if (obj.kind === "member_expression") {
       const subProp = obj.childForField("property") ?? obj.namedChildren()[1];
       if (subProp?.text() === "router" || subProp?.text() === "app") {
-        receiver = obj.text();
+        resolved = {
+          receiver: obj.text(),
+          receiverKind: subProp.text() === "app" ? "express-app" : "express-router"
+        };
       }
     }
-    if (receiver) {
+    if (resolved) {
       const argsNode = callExpr.childForField("arguments");
       const pathNode = argsNode ? argsNode.namedChildren()[0] : undefined;
-      return { receiver, pathNode };
+      return {
+        receiver: resolved.receiver,
+        receiverKind: resolved.receiverKind,
+        pathNode
+      };
     }
   }
 
   // Case B: Chained method e.g. router.route(path).post(...).get(...)
   const propLower = prop.text().toLowerCase();
   if (VALID_EXPRESS_METHODS.has(propLower) && obj.kind === "call_expression") {
-    return findRouteCall(obj);
+    return findRouteCall(obj, expressBindings);
   }
 
   return undefined;
@@ -108,7 +160,10 @@ function findRouteCall(
  *  - setting getter `app.get("env")` with 1 argument not starting with `/`
  *  - unrelated receivers like `console.log`, `axios.get`, `myMap.get`, `db.get`
  */
-function checkExpressRouteCall(node: SyntaxNode): ExpressCallMatch {
+function checkExpressRouteCall(
+  node: SyntaxNode,
+  expressBindings?: ExpressBindingsResult
+): ExpressCallMatch {
   if (node.kind !== "call_expression") {
     return { matched: false, receiver: "", methodName: "", strength: "direct" };
   }
@@ -136,22 +191,26 @@ function checkExpressRouteCall(node: SyntaxNode): ExpressCallMatch {
     }
 
     let receiverName = "";
+    let receiverKind: ExpressCallMatch["receiverKind"];
     let routePathNode: SyntaxNode | undefined;
 
     if (objectNode.kind === "identifier") {
-      const name = objectNode.text();
-      if (name === "app" || name === "router" || name === "server") {
-        receiverName = name;
+      const resolved = resolveIdentifierReceiver(objectNode.text(), expressBindings);
+      if (resolved) {
+        receiverName = resolved.receiver;
+        receiverKind = resolved.receiverKind;
       }
     } else if (objectNode.kind === "member_expression") {
       const subProp = objectNode.childForField("property") ?? objectNode.namedChildren()[1];
       if (subProp?.text() === "app" || subProp?.text() === "router") {
         receiverName = objectNode.text();
+        receiverKind = subProp.text() === "app" ? "express-app" : "express-router";
       }
     } else if (objectNode.kind === "call_expression") {
-      const routeCall = findRouteCall(objectNode);
+      const routeCall = findRouteCall(objectNode, expressBindings);
       if (routeCall) {
         receiverName = routeCall.receiver;
+        receiverKind = routeCall.receiverKind;
         routePathNode = routeCall.pathNode;
       }
     }
@@ -174,6 +233,7 @@ function checkExpressRouteCall(node: SyntaxNode): ExpressCallMatch {
     return {
       matched: true,
       receiver: receiverName,
+      receiverKind,
       methodName: propText,
       httpMethod,
       strength: "direct",
@@ -187,18 +247,18 @@ function checkExpressRouteCall(node: SyntaxNode): ExpressCallMatch {
     const objectNode = fnNode.childForField("object") ?? fnNode.namedChildren()[0];
     const indexNode = fnNode.childForField("index") ?? fnNode.namedChildren()[1];
 
-    if (
-      objectNode?.kind === "identifier" &&
-      (objectNode.text() === "app" || objectNode.text() === "router") &&
-      indexNode
-    ) {
-      return {
-        matched: true,
-        receiver: objectNode.text(),
-        methodName: indexNode.text(),
-        isDynamicMethod: true,
-        strength: "inferred"
-      };
+    if (objectNode?.kind === "identifier" && indexNode) {
+      const resolved = resolveIdentifierReceiver(objectNode.text(), expressBindings);
+      if (resolved && resolved.receiver !== "server") {
+        return {
+          matched: true,
+          receiver: resolved.receiver,
+          receiverKind: resolved.receiverKind,
+          methodName: indexNode.text(),
+          isDynamicMethod: true,
+          strength: "inferred"
+        };
+      }
     }
   }
 
@@ -801,10 +861,15 @@ function createPathParametersShape(
 /**
  * Traverses syntax node tree recursively using pre-order depth-first search.
  */
-function walkTree(node: SyntaxNode, visitor: (node: SyntaxNode) => void): void {
-  visitor(node);
+function walkTree(node: SyntaxNode, visitor: (node: SyntaxNode) => void, isRoot = true): void {
+  if (!isRoot && (node.kind === "ERROR" || node.isMissingToken?.())) {
+    return;
+  }
+  if (!isRoot || node.kind !== "ERROR") {
+    visitor(node);
+  }
   for (const child of node.namedChildren()) {
-    walkTree(child, visitor);
+    walkTree(child, visitor, false);
   }
 }
 
@@ -829,11 +894,16 @@ export function extractExpressObservations(
   const observations: ApiObservation[] = [];
   const warnings: AnalysisWarning[] = [];
   const mapper = new PositionMapper(document.text, document.uri);
+  const expressBindings = collectExpressBindings(parsed.root);
 
   walkTree(parsed.root, (node) => {
     signal?.throwIfAborted();
 
-    const match = checkExpressRouteCall(node);
+    if (node.kind === "call_expression" && node.containsSyntaxError?.()) {
+      return;
+    }
+
+    const match = checkExpressRouteCall(node, expressBindings);
     if (!match.matched) {
       return;
     }
@@ -960,7 +1030,7 @@ export function extractExpressObservations(
 
     // 4. Determine applicable mount prefixes (from ExpressMountRegistry if present)
     let applicableMounts: Array<{ prefix: string; mount: ExpressMountInfo }> = [];
-    if (mountRegistry && match.receiver !== "app") {
+    if (mountRegistry && match.receiverKind !== "express-app") {
       const docMounts = mountRegistry.getMountsForDocument(document.uri);
       const localMounts = mountRegistry.getMountsForLocalRouter(document.uri, match.receiver);
       applicableMounts = docMounts.length > 0 ? docMounts : localMounts;
@@ -988,7 +1058,7 @@ export function extractExpressObservations(
             languageId: document.languageId,
             framework: "express",
             extractorId: "express-extractor",
-            source: [callSpan],
+            source: [{ ...callSpan, role: "provider" }],
             snapshot: {
               uri: document.uri,
               contentHash: document.contentHash
@@ -1050,7 +1120,7 @@ export function extractExpressObservations(
           languageId: document.languageId,
           framework: "express",
           extractorId: "express-extractor",
-          source: [callSpan],
+          source: [{ ...callSpan, role: "provider" }],
           snapshot: {
             uri: document.uri,
             contentHash: document.contentHash
@@ -1084,7 +1154,7 @@ export function extractExpressObservations(
       languageId: document.languageId,
       framework: "express",
       extractorId: "express-extractor",
-      source: [callSpan],
+      source: [{ ...callSpan, role: "provider" }],
       snapshot: {
         uri: document.uri,
         contentHash: document.contentHash

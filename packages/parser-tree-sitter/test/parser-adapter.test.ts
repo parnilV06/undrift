@@ -491,4 +491,111 @@ describe("TreeSitterParserAdapter Unit Tests", () => {
       failingAdapter.dispose();
     });
   });
+
+  describe("13. End-to-end SyntaxErrorTracker registration with SyntaxNodeFacade", () => {
+    it("isolates suppressed grammar artifacts from genuine ERROR/MISSING nodes across calls, siblings, documents, and generations", async () => {
+      function findFirstNode(
+        node: import("@undrift/core").SyntaxNode,
+        predicate: (n: import("@undrift/core").SyntaxNode) => boolean
+      ): import("@undrift/core").SyntaxNode | undefined {
+        if (predicate(node)) return node;
+        for (const child of node.namedChildren()) {
+          const hit = findFirstNode(child, predicate);
+          if (hit) return hit;
+        }
+        return undefined;
+      }
+
+      // Generation 1 / Document 1: trailing generic comma artifact inside clean call + genuine broken sibling call + clean sibling call
+      const docGen1: SourceDocument = {
+        uri: "file:///tracker-doc.ts",
+        languageId: "typescript",
+        text: [
+          "declare const vi: any;",
+          'export const cleanArtifactCall = () => fetch("/api/clean", { method: "POST", body: JSON.stringify(vi.importActual<typeof import("fs")>("fs",)) });',
+          'export const genuineBrokenCall = () => fetch("/api/broken", { method: });',
+          'export const cleanSiblingCall = () => fetch("/api/sibling");'
+        ].join("\n"),
+        contentHash: "hash-gen1",
+        documentVersion: 1
+      };
+
+      const parsedGen1 = await adapter.parse({ document: docGen1 });
+      try {
+        // Genuine broken call produces a real invalid-syntax issue, while suppressed trailing comma does not
+        const errorIssues = parsedGen1.issues.filter((i) => i.isError);
+        expect(errorIssues.length).toBeGreaterThanOrEqual(1);
+        expect(errorIssues.some((i) => i.message.includes("fs"))).toBe(false);
+
+        const artifactCall = findFirstNode(
+          parsedGen1.root,
+          (n) => n.kind === "call_expression" && n.text().startsWith('fetch("/api/clean"')
+        );
+        const brokenCall = findFirstNode(
+          parsedGen1.root,
+          (n) => n.kind === "call_expression" && n.text().startsWith('fetch("/api/broken"')
+        );
+        const siblingCall = findFirstNode(
+          parsedGen1.root,
+          (n) => n.kind === "call_expression" && n.text().startsWith('fetch("/api/sibling"')
+        );
+
+        expect(artifactCall).toBeDefined();
+        expect(brokenCall).toBeDefined();
+        expect(siblingCall).toBeDefined();
+
+        expect(artifactCall?.containsSyntaxError?.()).toBe(false);
+        expect(brokenCall?.containsSyntaxError?.()).toBe(true);
+        expect(siblingCall?.containsSyntaxError?.()).toBe(false);
+        expect(parsedGen1.root.containsSyntaxError?.()).toBe(true);
+      } finally {
+        parsedGen1.dispose();
+      }
+
+      // Same document Generation 2 + independent Document 2: missing token + abstract property artifact
+      const docGen2: SourceDocument = {
+        uri: "file:///tracker-doc.ts",
+        languageId: "typescript",
+        text: 'export const ok = (x: { abstract: string }) => fetch("/api/v2/ok");',
+        contentHash: "hash-gen2",
+        documentVersion: 2
+      };
+      const docMissing: SourceDocument = {
+        uri: "file:///tracker-missing.ts",
+        languageId: "typescript",
+        text: "let x = (1 + 2;\nlet z = 99;",
+        contentHash: "hash-missing"
+      };
+
+      const parsedGen2 = await adapter.parse({ document: docGen2 });
+      const parsedMissing = await adapter.parse({ document: docMissing });
+      try {
+        expect(parsedGen2.issues).toEqual([]);
+        expect(parsedGen2.root.containsSyntaxError?.()).toBe(false);
+
+        const okCall = findFirstNode(
+          parsedGen2.root,
+          (n) => n.kind === "call_expression" && n.text().startsWith("fetch(")
+        );
+        expect(okCall?.containsSyntaxError?.()).toBe(false);
+
+        expect(parsedMissing.issues.some((i) => i.isError)).toBe(true);
+        expect(parsedMissing.root.containsSyntaxError?.()).toBe(true);
+        const missingNode = (function findMissing(
+          n: import("@undrift/core").SyntaxNode
+        ): import("@undrift/core").SyntaxNode | undefined {
+          if (n.isMissingToken?.()) return n;
+          for (const c of n.children()) {
+            const hit = findMissing(c);
+            if (hit) return hit;
+          }
+          return undefined;
+        })(parsedMissing.root);
+        expect(missingNode?.isMissingToken?.()).toBe(true);
+      } finally {
+        parsedMissing.dispose();
+        parsedGen2.dispose();
+      }
+    });
+  });
 });

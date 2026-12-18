@@ -677,7 +677,11 @@ export function indexLocalDeclarations(
   }
 
   // Pre-order tree traversal
-  function walk(node: SyntaxNode): void {
+  function walk(node: SyntaxNode, isRoot = true): void {
+    if (!isRoot && (node.kind === "ERROR" || node.isMissingToken?.())) {
+      return;
+    }
+
     if (node.kind === "lexical_declaration") {
       const declType = node.text().startsWith("const") ? "const" : "let";
       processDeclarationList(node, declType, false);
@@ -685,7 +689,7 @@ export function indexLocalDeclarations(
         if (child.kind === "variable_declarator") {
           const valNode = child.childForField("value") ?? child.namedChildren()[1];
           if (valNode) {
-            walk(valNode);
+            walk(valNode, false);
           }
         }
       }
@@ -698,7 +702,7 @@ export function indexLocalDeclarations(
         if (child.kind === "variable_declarator") {
           const valNode = child.childForField("value") ?? child.namedChildren()[1];
           if (valNode) {
-            walk(valNode);
+            walk(valNode, false);
           }
         }
       }
@@ -709,7 +713,7 @@ export function indexLocalDeclarations(
       processFunctionDeclaration(node, false);
       const bodyNode = node.childForField("body");
       if (bodyNode) {
-        walk(bodyNode);
+        walk(bodyNode, false);
       }
       return;
     }
@@ -735,7 +739,7 @@ export function indexLocalDeclarations(
     }
 
     for (const child of node.namedChildren()) {
-      walk(child);
+      walk(child, false);
     }
   }
 

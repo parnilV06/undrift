@@ -319,8 +319,20 @@ export function extractTypeFields(
 ): FieldShape[] {
   const fields: FieldShape[] = [];
 
-  for (const child of typeContainerNode.namedChildren()) {
+  const namedChildren = typeContainerNode.namedChildren();
+  for (let i = 0; i < namedChildren.length; i++) {
+    const child = namedChildren[i];
     if (child.kind !== "property_signature") {
+      continue;
+    }
+
+    // Skip orphaned bare type tokens left immediately after Tree-sitter's `abstract?:` recovery artifact
+    const prev = i > 0 ? namedChildren[i - 1] : undefined;
+    if (
+      prev?.kind === "ERROR" &&
+      /^(?:;\s*)?(?:readonly\s+)?abstract\s*\?\s*:$/.test(prev.text().trim()) &&
+      !(child.childForField("type") ?? child.namedChildren().find((c) => c.kind === "type_annotation"))
+    ) {
       continue;
     }
 

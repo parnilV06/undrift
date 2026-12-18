@@ -19,15 +19,18 @@
   <a href="https://code.visualstudio.com/api">
     <img src="https://img.shields.io/badge/Editor-VS%20Code-007ACC?style=for-the-badge&logo=visualstudiocode&logoColor=white" alt="VS Code" />
   </a>
-  <a href="LICENSE">
+  <a href="https://open-vsx.org/extension/ParnilVyawahare/undrift">
+    <img src="https://img.shields.io/badge/Registry-Open%20VSX-7C3AED?style=for-the-badge&logo=eclipse&logoColor=white" alt="Open VSX" />
+  </a>
+  <a href="LICENSE.md">
     <img src="https://img.shields.io/badge/License-GPL--3.0--only-blue.svg?style=for-the-badge" alt="GNU GPL v3.0-only" />
   </a>
 </p>
 
 <p>
   <img src="https://img.shields.io/badge/V1-Feature%20Complete-16A34A?style=flat-square" alt="V1 feature complete" />
-  <img src="https://img.shields.io/badge/Release-Preparation%20In%20Progress-D97706?style=flat-square" alt="V1 Released on MarketPlace" />
-  <img src="https://img.shields.io/badge/Tests-1%2C058%20Passing-16A34A?style=flat-square" alt="1,058 tests passing" />
+  <img src="https://img.shields.io/badge/Release-Preparation%20In%20Progress-D97706?style=flat-square" alt="V1.1.0 release preparation in progress" />
+  <img src="https://img.shields.io/badge/Tests-1%2C151%20Passing-16A34A?style=flat-square" alt="1,151 tests passing" />
   <img src="https://img.shields.io/badge/Architecture-Local--First-7C3AED?style=flat-square" alt="Local-first architecture" />
 </p>
 
@@ -44,7 +47,7 @@
 ---
 
 > [!IMPORTANT]
-> **Current project status — November 2026:** UNDRIFT V1 implementation is feature-complete across Phases 1–6. Automated regression checks and isolated synthetic-fixture component-integration acceptance scenarios have passed. The project is in final release preparation. The VS Code Marketplace release and landing-page deployment have **not** happened yet. A final manual acceptance pass through the live Extension Development Host remains a separate validation step.
+> **Current project status — December 2026:** UNDRIFT V1 implementation is feature-complete across Phases 1–6. Version 1.0.0 is available on the Visual Studio Code Marketplace and Open VSX. The V1.1.0 release adds workspace-aware Vite environment resolution and improved wrapper and static route resolution. Automated regression checks pass (63 test files, 1,151 tests). A final manual acceptance pass through the live Extension Development Host remains a separate validation step.
 
 ## Table of Contents
 
@@ -99,11 +102,12 @@ UNDRIFT brings that integration boundary into the developer workspace.
 | **Analysis approach** | Static source analysis; no application execution |
 | **Parser** | Web-Tree-sitter with WebAssembly grammars |
 | **V1 language scope** | JavaScript and TypeScript, including JSX/TSX |
-| **Consumer patterns** | Standard `fetch()` and Axios method calls |
+| **Consumer patterns** | Supported `fetch()` and Axios calls, including supported 1-hop Fetch wrappers |
 | **Provider patterns** | Express route declarations and supported Next.js route-handler patterns |
+| **Environment resolution** | Workspace-aware Vite `.env*` and `vite.config.*` resolution for supported static patterns |
 | **Core architecture** | Editor-independent analysis core with a VS Code host adapter |
 | **Privacy model** | Local-first; source code is analyzed on the developer's machine |
-| **Current milestone** | V1 feature-complete; release preparation in progress |
+| **Current milestone** | V1.0.0 published; V1.1.0 release preparation in progress |
 
 ---
 
@@ -286,8 +290,11 @@ The table below reflects the V1 implementation state represented by the current 
 | Dirty editor buffer support | **Implemented** | Uses unsaved editor contents in preference to the on-disk version. |
 | Tree-sitter WASM parsing | **Implemented** | Parses JavaScript, TypeScript, JSX, and TSX through WebAssembly grammars. |
 | API observation contracts | **Implemented** | Produces language-neutral consumer/provider observations with source evidence and coverage metadata. |
-| Fetch extraction | **Implemented** | Recognizes supported standard `fetch()` calls, methods, routes, and statically discoverable request payloads. |
-| Axios extraction | **Implemented** | Recognizes supported Axios method calls and statically discoverable request information. |
+| Fetch extraction | **Implemented** | Recognizes supported standard `fetch()` calls, methods, routes, statically discoverable request payloads, and 1-hop Fetch wrapper callsites (cross-module and same-module). |
+| Axios extraction | **Implemented** | Recognizes supported Axios method calls, cross-module clients, request-level `baseURL` overrides, and statically discoverable request information. |
+| Workspace Vite environment resolution | **Implemented — bounded** | Loads active `.env*` files through supported static `vite.config.*` inspection (`mode`, `envDir`, `envPrefix`) and resolves supported environment lookups with value-free provenance. |
+| Configuration file monitoring | **Implemented** | Watches `.env*`, `vite.config.*`, and `package.json` inputs and re-analyzes when they change. |
+| Test file analysis control | **Implemented** | `undrift.analysis.includeTests` controls whether recognized test files are included; excluded test findings stay hidden from active views. |
 | Express provider extraction | **Implemented** | Extracts supported `app.<method>()` and `router.<method>()` route declarations and response information. |
 | Next.js route extraction | **Implemented — bounded patterns** | Supports the implemented App Router and bounded Pages Router patterns, including dynamic route normalization. |
 | Cross-file and real-world scan hardening | **Implemented — bounded** | Includes supported route composition, helper argument, payload dataflow, and attribution improvements; unresolved cases remain explicit. |
@@ -302,7 +309,8 @@ The table below reflects the V1 implementation state represented by the current 
 | Continuous workspace analysis | **Implemented** | Runs startup analysis and schedules re-analysis on relevant document and filesystem changes. |
 | Live drift resolution | **Implemented** | Reconciles findings when a mismatch is corrected, reverted, or discarded. |
 | AI-based automatic resolution | **Not in V1** | A future AI Resolution Layer is outside the current V1 implementation scope. |
-| VS Code Marketplace publication | **Pending** | Release packaging and publication are part of the remaining release workflow. |
+| VS Code Marketplace publication | **Published — V1.0.0** | V1.0.0 is published; V1.1.0 publication uses the OIDC Trusted Publishing workflow. |
+| Open VSX publication | **Published — V1.0.0** | V1.0.0 is published; V1.1.0 publication uses OIDC Trusted Publishing. |
 | Public landing page | **In progress** | Landing-page work is underway; deployment is a separate release activity. |
 
 ### Phase 6 implementation breakdown
@@ -330,8 +338,9 @@ UNDRIFT's V1 extraction scope is intentionally bounded. The analyzer recognizes 
 |---|---|---|
 | Standard Fetch | `fetch("/api/tasks")` | Route and default `GET` method |
 | Fetch with options | `fetch(url, { method, body })` | Static method and supported request payload details |
-| Axios methods | `axios.get/post/put/patch/delete(...)` | Method, route, and supported request-body information |
-| Static constants | `const API = "/api/tasks"; fetch(API)` | Same-document static value resolution |
+| Shared Fetch wrappers | 1-hop exported helpers (`request`, `apiRequest`), including callsites in the defining module | Composed base prefix (`resolved`, `inferred`, or workspace env) + callsite path, preserving `relativePath` when base URL is unresolved |
+| Axios methods & configs | `axios.get/post/...`, `axios.create({ baseURL })`, `axios(config)`, `client.request(config)`, request-level `{ baseURL }` | Method, effective path (respecting object-spread precedence & absolute URLs), and cross-module client resolution |
+| Static & Vite env constants | Same-document or 1-hop exported `const`, `.replace(/\/+$/, "")`, `import.meta.env.X ?? "/api/v1"`, and supported workspace Vite env files | Bounded static or workspace-env resolution; unresolved environment lookups stay explicitly uncertain |
 | Supported helper patterns | Statically traceable helper arguments and payload flows | Resolved route or payload details where the implemented analysis can establish provenance |
 
 ### Provider patterns
@@ -348,7 +357,11 @@ UNDRIFT's V1 extraction scope is intentionally bounded. The analyzer recognizes 
 
 The implementation evolved beyond isolated one-file extraction. The current analyzer includes bounded handling for:
 
-- Mounted Express routes and composed API URL patterns.
+- Workspace-aware Vite environment resolution: active `.env`, `.env.local`, `.env.<mode>`, and `.env.<mode>.local` files are loaded in Vite order through static `vite.config.*` `envDir`/`envPrefix` inspection and supported mode selection. `.env.example`, `.env.sample`, and `.env.template` are ignored, and values are not written to analysis results.
+- Same-module and cross-module Fetch wrapper callsites, without duplicating the wrapper's internal `fetch` call.
+- Mounted Express routes (including same-file/exported constant prefixes and recursive cross-file router chains) and faithful HTTP/mount URL concatenation without silent prefix stripping or duplicate-prefix removal.
+- Bounded cross-module Axios client discovery, object-spread precedence (`{ ...defaults, baseURL }` vs `{ baseURL, ...defaults }`), request-level `{ baseURL }` overrides, and absolute URL bypass.
+- Parser error recovery and classification distinguishing valid unsupported grammar constructs (e.g., TS `accessor` class fields) from syntax errors, extracting intact sibling endpoints around localized malformed regions while keeping coverage incomplete.
 - Next.js dynamic and nested dynamic route normalization.
 - Static request payload inference from supported expressions.
 - Statically traceable API helper route arguments.
@@ -358,7 +371,7 @@ The implementation evolved beyond isolated one-file extraction. The current anal
 
 ### Important extraction boundary
 
-A recognized syntax pattern is not the same as arbitrary semantic execution. Dynamic method dispatch, runtime-built URLs, complex wrapper chains, reflection, and unsupported module flows may remain unknown or partially understood. UNDRIFT reports these limitations rather than manufacturing a contract.
+A recognized syntax pattern is not the same as arbitrary semantic execution. Dynamic method dispatch, runtime-built URLs, external presigned-storage destinations that depend on backend responses, complex wrapper chains, reflection, and unsupported module flows may remain unknown or partially understood. Static extraction does not establish runtime reachability. UNDRIFT reports these limitations rather than manufacturing a contract.
 
 ---
 
@@ -570,29 +583,26 @@ Every extracted fact should carry enough context for the analysis engine to deci
 
 | Evidence concept | Meaning |
 |---|---|
-| `direct` | Directly present in a recognized source construct |
-| `resolved` | Obtained by resolving a supported static declaration or reference |
-| `inferred` | Derived through a supported inference with traceable provenance |
+| `direct` (`known`) | Directly present in a recognized source construct |
+| `resolved` | Obtained by resolving a bounded local or 1-hop imported static declaration |
+| `inferred` | Derived through an explicitly supported inference (e.g., static env fallback `import.meta.env.X ?? "/api/v1"` or heuristic similarity) |
+| `partial` (`relativePath` preserved) | Independently known parts (such as method or relative route path) when base URL or shape completeness cannot be fully established |
+| `dynamic` | Depends on runtime values without a static resolution |
 | `unknown` | The available source does not justify a reliable value |
+| `unsupported-syntax` | Valid language syntax beyond the bundled Tree-sitter grammar (`UNSUPPORTED_PATTERN` / `UND900`) |
+| `invalid-syntax` | Genuine or unrecovered syntax error (`PARSE_ERROR` / `UND920`) |
 
-UNDRIFT uses explicit knowledge states rather than pretending every expression can be statically evaluated.
+### Coverage, parser recovery, and definitive drift conditions
 
-```ts
-// Direct evidence: a literal route.
-fetch("/api/tasks");
+Analysis coverage is not just a progress indicator. It governs both parser recovery and whether absence-based drift conclusions can be trusted:
 
-// Resolved evidence: a same-document static constant.
-const TASKS_API = "/api/tasks";
-fetch(TASKS_API);
+- **Parser recovery & error isolation:** A localized parse error preserves intact sibling endpoints outside the `ERROR` subtree (and across independent files) for matching and inspection, while intentionally rejecting malformed calls themselves and keeping affected scope coverage incomplete so accepted snapshots are never overwritten by incomplete runs.
+- **Conditions for definitive drift (`UND100`, `UND110`, `UND120`, `UND130`):**
+  - `UND120` (method conflict) and `UND130` (suspected route mismatch) require known route shapes and compatible known/conflicting methods.
+  - `UND100` (missing provider) requires a complete backend scope and rejects consumers whose route is dynamic or whose `baseUrlState` is `dynamic`/`unknown`.
+  - `UND110` (provider with no known consumer) is informational only and requires a complete consumer scope so unresolved wrappers or parse-errored frontend files never trigger false orphaned-provider notices.
 
-// Unknown or dynamic: runtime construction cannot be assumed.
-const endpoint = getEndpointFromRuntimeConfig();
-fetch(endpoint);
-```
-
-### Coverage is part of the result
-
-Analysis coverage is not just a progress indicator. It affects whether the engine can responsibly conclude that a consumer or provider is absent. If a scan is incomplete or a relevant pattern is unsupported, UNDRIFT preserves that limitation so that absence is not misreported as confirmed drift.
+Analysis coverage is part of the integrity contract: UNDRIFT preserves incomplete coverage and uncertainty rather than manufacturing certainty from partial evidence.
 
 ---
 
@@ -697,6 +707,13 @@ The landing page is being developed as a separate workstream. Its final reposito
 
 ## Getting Started
 
+### Install the released extension
+
+Version 1.0.0 is available on the Visual Studio Code Marketplace and Open VSX. V1.1.0 is not published yet.
+
+- **VS Code Marketplace:** search for **UNDRIFT** or run `code --install-extension ParnilVyawahare.undrift`.
+- **Open VSX:** [ParnilVyawahare.undrift](https://open-vsx.org/extension/ParnilVyawahare/undrift).
+
 ### Prerequisites
 
 - **Node.js:** `>= 18.0.0` (use the version supported by the current workspace toolchain).
@@ -756,6 +773,8 @@ UNDRIFT exposes analysis behavior through VS Code settings under the `undrift.an
 | `undrift.analysis.autoRun` | `boolean` | `true` | Enables or disables automatic background analysis after relevant workspace changes. |
 | `undrift.analysis.debounceMs` | `number` | `800` | Debounce delay, in milliseconds, before scheduled analysis runs. Supported range: `100`–`5000`. |
 | `undrift.analysis.runOnStartup` | `boolean` | `true` | Runs an initial workspace analysis when a workspace is opened. |
+| `undrift.analysis.includeTests` | `boolean` | `false` | Includes recognized test files (`**/tests/**`, `**/__tests__/**`, `*.test.*`, `*.spec.*`) in analysis. Test observations are marked separately from production contracts. |
+| `undrift.analysis.viteMode` | `string` | `""` | Optional explicit Vite mode for workspace environment resolution (for example `development` or `production`). Leave empty to derive the mode from package scripts (default: `development`). |
 
 Example `settings.json`:
 
@@ -763,11 +782,17 @@ Example `settings.json`:
 {
   "undrift.analysis.autoRun": true,
   "undrift.analysis.debounceMs": 800,
-  "undrift.analysis.runOnStartup": true
+  "undrift.analysis.runOnStartup": true,
+  "undrift.analysis.includeTests": false,
+  "undrift.analysis.viteMode": ""
 }
 ```
 
 Settings are read by the extension configuration layer. Consult the extension manifest and current configuration implementation for the authoritative behavior of a particular build.
+
+### Workspace environment resolution
+
+When analyzing a workspace, UNDRIFT discovers active Vite environment files (`.env`, `.env.local`, `.env.<mode>`, `.env.<mode>.local`), `vite.config.*`, and package manifests. It statically reads `mode`, `envDir`, and `envPrefix` and resolves supported environment lookups. Template files such as `.env.example` are ignored. Values stay in memory and are not written to snapshots, diagnostics, or reports. Unresolved or dynamic environment lookups remain explicit warnings and are not guessed.
 
 ### Workspace exclusions
 
@@ -791,8 +816,8 @@ UNDRIFT has completed its V1 automated regression and component-integration vali
 ### Latest reported automated quality checks
 
 <p>
-  <img src="https://img.shields.io/badge/Test%20files-58%20passed-16A34A?style=flat-square" alt="58 test files passed" />
-  <img src="https://img.shields.io/badge/Tests-1%2C058%20passed-16A34A?style=flat-square" alt="1,058 tests passed" />
+  <img src="https://img.shields.io/badge/Test%20files-63%20passed-16A34A?style=flat-square" alt="63 test files passed" />
+  <img src="https://img.shields.io/badge/Tests-1%2C151%20passed-16A34A?style=flat-square" alt="1,151 tests passed" />
   <img src="https://img.shields.io/badge/TypeScript-0%20errors-16A34A?style=flat-square" alt="Zero TypeScript errors" />
   <img src="https://img.shields.io/badge/ESLint-0%20warnings-16A34A?style=flat-square" alt="Zero ESLint warnings" />
   <img src="https://img.shields.io/badge/Build-Passing-16A34A?style=flat-square" alt="Build passing" />
@@ -800,11 +825,11 @@ UNDRIFT has completed its V1 automated regression and component-integration vali
 
 | Check | Latest reported result |
 |---|---|
-| Monorepo tests | **1,058 passing tests across 58 test files** |
+| Monorepo tests | **1,151 passing tests across 63 test files** |
 | TypeScript typecheck | **Passed — zero errors** |
 | ESLint | **Passed — zero errors and warnings** |
 | Extension/package build | **Passed** |
-| Working tree after acceptance verification | **Clean** |
+| V1.1.0 checkpoint working tree | **Clean before release preparation** |
 | Sample project protection check | **No changes reported under `examples/`** |
 
 ### Continuous-analysis acceptance coverage
@@ -878,9 +903,12 @@ UNDRIFT V1 is intentionally scoped. The following boundaries should be understoo
 <details>
 <summary><strong>Static-analysis boundaries</strong></summary>
 
-- Runtime-generated URLs, computed methods, dynamic route registration, and complex wrapper functions may not be statically resolvable.
-- Complex import graphs, aliasing, and cross-module dataflow are supported only where explicitly implemented.
-- Some request or response shapes may be partial because the relevant construction or type information cannot be established.
+- Runtime-generated URLs, computed methods, multi-hop wrapper chains (`>= 2` hops), complex URL builder classes, and arbitrary `.replace()` / helper calls cannot be statically resolved and remain `dynamic`/`unknown`.
+- Complex import graphs, barrel re-exports, dynamic `require(...)`, and Express `req.body` schema inference outside supported TypeScript/Next.js/shape patterns remain incomplete unless explicitly supported.
+- Workspace Vite environment resolution is limited to supported static Vite config forms and active `.env*` files. Deployment-only variables, unsupported config expressions, and dynamic environment access remain uncertain.
+- Client response-to-request dataflow is not modeled. Dynamic URL values that cannot be resolved statically remain uncertain, and external presigned-storage destinations returned by a backend response are not classified automatically.
+- Static extraction does not establish runtime reachability. Incomplete analysis coverage can prevent completeness-dependent findings from being emitted.
+- Severe unclosed delimiter errors near top-level declarations can still cause Tree-sitter LR recovery to merge subsequent sibling statements into an `ERROR` subtree.
 - Dynamic expressions are not executed to discover their runtime value.
 - A missing match is not automatically proof that an endpoint is unused or dead.
 
@@ -902,8 +930,8 @@ UNDRIFT V1 is intentionally scoped. The following boundaries should be understoo
 
 - V1 targets Visual Studio Code. Compatibility with other VS Code-based IDEs requires separate testing.
 - Automated tests and component-integration acceptance do not replace manual Extension Development Host acceptance.
-- The VS Code Marketplace publication is pending.
-- The public landing page is under development and has not yet been deployed.
+- Version 1.0.0 is published on the Visual Studio Code Marketplace and Open VSX. V1.1.0 publication is pending.
+- The public landing page is maintained as a separate workstream.
 
 </details>
 
@@ -911,7 +939,7 @@ UNDRIFT V1 is intentionally scoped. The following boundaries should be understoo
 
 ## Roadmap and Release Status
 
-UNDRIFT was developed through six implementation phases. The V1 engineering scope is now feature-complete; the remaining work is focused on release validation and distribution.
+UNDRIFT was developed through six implementation phases. The V1.0.0 release is available on both marketplaces. The V1.1.0 engineering scope is complete, and release preparation is in progress.
 
 ```mermaid
 flowchart TD
@@ -921,10 +949,10 @@ flowchart TD
     P4 --> P5["Phase 5<br/>Persistence & reconciliation<br/>COMPLETE"]
     P5 --> P6["Phase 6<br/>Workbench + live analysis<br/>COMPLETE"]
     P6 --> R1["Final live IDE acceptance<br/>PENDING"]
-    R1 --> R2["GitHub README & release metadata<br/>IN PROGRESS"]
-    R2 --> R3["GitHub V1 release<br/>PENDING"]
-    R3 --> R4["VS Code Marketplace publication<br/>PENDING"]
-    R4 --> R5["Landing page deployment<br/>IN PROGRESS"]
+    R1 --> R2["V1.1.0 release metadata and docs<br/>IN PROGRESS"]
+    R2 --> R3["GitHub V1.1.0 release<br/>PENDING"]
+    R3 --> R4["VS Code Marketplace + Open VSX publication<br/>PENDING"]
+    R4 --> R5["Landing page update<br/>PENDING"]
 
     style P1 fill:#14532d,stroke:#22c55e,color:#fff
     style P2 fill:#14532d,stroke:#22c55e,color:#fff
@@ -1014,14 +1042,16 @@ flowchart TD
 
 | Release activity | Status |
 |---|---|
-| V1 implementation scope | **Complete** |
-| Automated regression suite | **Passed** |
+| V1 implementation scope | **Complete (V1.1.0)** |
+| Automated regression suite | **Passed (63 files, 1,151 tests)** |
 | Component-integration acceptance scenarios | **Passed** |
 | Manual live IDE acceptance | **Pending** |
-| Final GitHub engineering PR | **Merged into main** |
-| Public README refresh | **Commited and Updated** |
-| GitHub V1 tag and release | **Completed** |
-| VS Code Marketplace package and publication | **Published at VS Code MarketPlace** |
+| V1.0.0 engineering work | **Merged into main** |
+| Public README refresh | **Updated for V1.1.0 release preparation** |
+| GitHub V1.0.0 tag and release | **Completed** |
+| GitHub V1.1.0 tag and release | **Pending** |
+| VS Code Marketplace package and publication | **V1.0.0 published; V1.1.0 pending** |
+| Open VSX package and publication | **V1.0.0 published; V1.1.0 pending** |
 | Landing page implementation | **Completed** |
 | Landing page deployment | **Deployed** |
 
@@ -1041,7 +1071,7 @@ The `docs/` directory contains the detailed product and engineering specificatio
 | [HLD — High-Level Design](docs/HLD.md) | System boundaries, package responsibilities, architecture, and end-to-end data flow |
 | [LLD — Low-Level Design](docs/LLD.md) | Concrete contracts, interfaces, analysis rules, extraction logic, and lifecycle details |
 | [DEVELOPMENT — Development Guide](docs/DEVELOPMENT.md) | Repository setup, build/test commands, extension debugging, and local development workflow |
-| [CONTRIBUTING — Open-Source Contribution Guide](CONTRIBUTING.md) | Guidlines on How to contribute to the project |
+| [CONTRIBUTING — Open-Source Contribution Guide](CONTRIBUTING.MD) | Guidelines on how to contribute to the project |
 
 
 ## Contributing
@@ -1056,7 +1086,7 @@ Before contributing:
 
 1. Check the [existing issues](https://github.com/parnilV06/undrift/issues) to see whether the problem or feature has already been discussed.
 2. For larger changes or new functionality, open an issue first to discuss the proposed approach.
-3. Read the [Contributing Guide](CONTRIBUTING.md) to understand the repository structure, development setup, testing workflow, and pull request process.
+3. Read the [Contributing Guide](CONTRIBUTING.MD) to understand the repository structure, development setup, testing workflow, and pull request process.
 4. Refer to the technical documentation in [`docs/`](docs/) when working on specific components.
 
 ### A Few Things to Keep in Mind
@@ -1079,7 +1109,7 @@ npm run format:check
 npm run build
 \`\`\`
 
-For detailed instructions, conventions, and contribution guidelines, see **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+For detailed instructions, conventions, and contribution guidelines, see **[CONTRIBUTING.MD](CONTRIBUTING.MD)**.
 
 Have a question or found something that needs improvement? Open an issue in the [UNDRIFT repository](https://github.com/parnilV06/undrift/issues).
 
@@ -1093,7 +1123,8 @@ UNDRIFT is licensed under the [GNU General Public License v3.0 only](https://www
 - **Issues:** [Report a bug or request a feature](https://github.com/parnilV06/undrift/issues)
 - **Project Docs:** [`docs/`](docs/)
 - **Documentation Website :** [https://undrift.pages.dev/](https://undrift.pages.dev/)
-- **VS Code MarketPlace  :** [UNDRIFT on VS-Code MarketPlace](https://marketplace.visualstudio.com/items?itemName=ParnilVyawahare.undrift)
+- **VS Code Marketplace  :** [UNDRIFT on VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=ParnilVyawahare.undrift)
+- **Open VSX  :** [UNDRIFT on Open VSX](https://open-vsx.org/extension/ParnilVyawahare/undrift)
 
 ---
 

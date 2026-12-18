@@ -1,4 +1,4 @@
-name: Publish Extension to VS Code Marketplace
+name: Publish Extension to VS Code Marketplace and Open VSX
 
 "on":
   release:
@@ -8,12 +8,12 @@ name: Publish Extension to VS Code Marketplace
       release_tag:
         description: "GitHub release tag to publish"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
         type: string
 
 jobs:
   publish:
-    name: Publish to Marketplace
+    name: Publish to Marketplaces
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -63,6 +63,12 @@ jobs:
 
           echo "Version match confirmed: $PKG_VERSION"
 
+      # Registries publish independently. If one registry fails after the other succeeds,
+      # the workflow fails and the successful publication remains in place.
       - name: Publish to VS Code Marketplace (OIDC Trusted Publishing)
         working-directory: apps/vscode-extension
         run: npx @vscode/vsce publish --oidc --no-dependencies
+
+      - name: Publish to Open VSX Registry (OIDC Trusted Publishing)
+        working-directory: apps/vscode-extension
+        run: npx ovsx publish --trusted-publishing --no-dependencies

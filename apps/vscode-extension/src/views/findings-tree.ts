@@ -22,6 +22,8 @@ import {
   sourceSpanToVsCodeRange
 } from "../diagnostics";
 import type { ExtensionLogger } from "../logging/output-channel";
+import { filterPresentedFindings } from "../workspace";
+import { resolveLocationRole, type ResolvedLocationRoleKey } from "./location-role";
 
 /**
  * High-level verification presentation state distinguishing freshly verified current code
@@ -43,6 +45,7 @@ export type VerificationState =
 export interface TreeViewStatus {
   readonly state: VerificationState;
   readonly timestamp?: string;
+  readonly lastScanAttemptTimestamp?: string;
   readonly message?: string;
 }
 
@@ -198,13 +201,14 @@ export class FindingTreeItem extends FindingsTreeItem {
   constructor(
     public readonly finding: DiagnosticFindingSource,
     public readonly latestLifecycleEvent?: FindingLifecycleEvent,
-    collapsibleState: vscode.TreeItemCollapsibleState = TreeCollapsibleState.Collapsed
+    collapsibleState: vscode.TreeItemCollapsibleState = TreeCollapsibleState.Collapsed,
+    public readonly isFromPriorSnapshot = false
   ) {
     super(finding.title, collapsibleState);
 
     this.contextValue = `undrift.finding.${finding.severity}`;
-    this.description = formatFindingDescription(finding, latestLifecycleEvent);
-    this.tooltip = formatFindingTooltip(finding, latestLifecycleEvent);
+    this.description = formatFindingDescription(finding, latestLifecycleEvent, isFromPriorSnapshot);
+    this.tooltip = formatFindingTooltip(finding, latestLifecycleEvent, isFromPriorSnapshot);
     this.iconPath = getSeverityThemeIcon(finding.severity);
 
     // Primary navigation command when item itself is selected
@@ -226,22 +230,44 @@ export class LocationTreeItem extends FindingsTreeItem {
   public readonly kind: TreeItemKind = "location";
 
   constructor(
-    public readonly role: "consumer" | "provider" | "location",
+    public readonly role: ResolvedLocationRoleKey,
     public readonly span: SourceSpan,
-    findingTitle: string
+    findingTitle: string,
+    explicitLabel?: string,
+    explicitIcon?: "server" | "file-code" | "link"
   ) {
     const baseName = extractBaseName(span.uri);
     const line1 = span.start ? span.start.line + 1 : 1;
     const col1 = span.start ? span.start.character + 1 : 1;
     const rolePrefix =
-      role === "consumer" ? "Consumer" : role === "provider" ? "Provider" : "Location";
+      explicitLabel ??
+      (role === "consumer"
+        ? "Consumer"
+        : role === "consumer-wrapper"
+          ? "Consumer Wrapper"
+          : role === "consumer-helper"
+            ? "Consumer Helper"
+            : role === "provider"
+              ? "Provider"
+              : role === "provider-mount"
+                ? "Provider Mount"
+                : role === "consumer-location"
+                  ? "Consumer Location"
+                  : role === "provider-location"
+                    ? "Provider Location"
+                    : "Location");
+    const iconName =
+      explicitIcon ??
+      (role === "provider" || role === "provider-mount" || role === "provider-location"
+        ? "server"
+        : "file-code");
 
     super(`${rolePrefix}: ${baseName}:${line1}`, TreeCollapsibleState.None);
 
     this.contextValue = `undrift.location.${role}`;
     this.description = `line ${line1}, col ${col1}`;
     this.tooltip = `${rolePrefix} side for "${findingTitle}"\n${span.uri} [${line1}:${col1}]`;
-    this.iconPath = new ThemeIconClass(role === "provider" ? "server" : "file-code");
+    this.iconPath = new ThemeIconClass(iconName);
 
     if (sourceSpanToVsCodeRange(span)) {
       this.command = {
@@ -309,8 +335,10 @@ interface WorkspaceViewState {
   workspaceId: WorkspaceId;
   status: VerificationState;
   timestamp?: string;
+  lastScanAttemptTimestamp?: string;
   message?: string;
   findings: readonly DiagnosticFindingSource[];
+  rawFindings?: readonly DiagnosticFindingSource[];
   history: readonly FindingLifecycleEvent[];
 }
 
@@ -395,13 +423,16 @@ export class FindingsTreeDataProvider
       const snap = coordinator.getLastKnownSnapshot(wsId);
       const hist = coordinator.getLastKnownHistory(wsId) ?? [];
       if (snap) {
-        this.setWorkspaceState({
-          workspaceId: wsId,
-          status: "last-known",
-          timestamp: snap.analyzedAt ? new Date(snap.analyzedAt).toISOString() : undefined,
-          findings: snap.findings,
-          history: hist
-        });
+        this.setWorkspaceState(
+          this.applyPresentationFilter({
+            workspaceId: wsId,
+            status: "last-known",
+            timestamp: snap.analyzedAt ? new Date(snap.analyzedAt).toISOString() : undefined,
+            findings: snap.findings,
+            rawFindings: snap.findings,
+            history: hist
+          })
+        );
       }
     }
   }
@@ -458,6 +489,7 @@ export class FindingsTreeDataProvider
     const statusItem = new StatusTreeItem({
       state: state.status,
       timestamp: state.timestamp,
+      lastScanAttemptTimestamp: state.lastScanAttemptTimestamp,
       message: state.message
     });
 
@@ -579,10 +611,15 @@ export class FindingsTreeDataProvider
   ): FindingTreeItem[] {
     const history = state?.history ?? [];
     const historyMap = this.buildLatestHistoryMap(history);
+    const isPriorSnapshot =
+      state?.status === "analysis-incomplete" ||
+      state?.status === "last-known" ||
+      state?.status === "analysis-failed" ||
+      state?.status === "analysis-cancelled";
 
     return group.findings.map((f) => {
       const latestEvent = historyMap.get(f.id);
-      return new FindingTreeItem(f, latestEvent);
+      return new FindingTreeItem(f, latestEvent, TreeCollapsibleState.Collapsed, isPriorSnapshot);
     });
   }
 
@@ -593,17 +630,14 @@ export class FindingsTreeDataProvider
     const finding = element.finding;
     const items: FindingsTreeItem[] = [];
 
-    // 1. Source locations (Consumer and Provider sides)
+    // 1. Source locations (using explicit roles, never blindly labeling wrapper spans as providers)
     const locations = finding.sourceLocations ?? [];
-    if (locations.length >= 2) {
-      items.push(new LocationTreeItem("consumer", locations[0], finding.title));
-      items.push(new LocationTreeItem("provider", locations[1], finding.title));
-      for (let i = 2; i < locations.length; i++) {
-        items.push(new LocationTreeItem("location", locations[i], finding.title));
-      }
-    } else if (locations.length === 1) {
-      const role = finding.ruleId === "UND110" ? "provider" : "consumer";
-      items.push(new LocationTreeItem(role, locations[0], finding.title));
+    for (let i = 0; i < locations.length; i++) {
+      const span = locations[i];
+      const roleInfo = resolveLocationRole(span, i, locations.length, finding.ruleId);
+      items.push(
+        new LocationTreeItem(roleInfo.key, span, finding.title, roleInfo.label, roleInfo.icon)
+      );
     }
 
     // 2. Evidence strength metadata
@@ -675,15 +709,18 @@ export class FindingsTreeDataProvider
     this.activeWorkspaceId = wsId;
 
     if (restored.snapshot) {
-      this.setWorkspaceState({
-        workspaceId: wsId,
-        status: "last-known",
-        timestamp: restored.snapshot.analyzedAt
-          ? new Date(restored.snapshot.analyzedAt).toISOString()
-          : undefined,
-        findings: restored.snapshot.findings,
-        history: restored.history ?? []
-      });
+      this.setWorkspaceState(
+        this.applyPresentationFilter({
+          workspaceId: wsId,
+          status: "last-known",
+          timestamp: restored.snapshot.analyzedAt
+            ? new Date(restored.snapshot.analyzedAt).toISOString()
+            : undefined,
+          findings: restored.snapshot.findings,
+          rawFindings: restored.snapshot.findings,
+          history: restored.history ?? []
+        })
+      );
     } else {
       this.setWorkspaceState({
         workspaceId: wsId,
@@ -736,13 +773,16 @@ export class FindingsTreeDataProvider
             : new Date().toISOString();
         const history = this.coordinator?.getLastKnownHistory(wsId) ?? [];
 
-        this.setWorkspaceState({
-          workspaceId: wsId,
-          status: "freshly-verified",
-          timestamp,
-          findings,
-          history
-        });
+        this.setWorkspaceState(
+          this.applyPresentationFilter({
+            workspaceId: wsId,
+            status: "freshly-verified",
+            timestamp,
+            findings,
+            rawFindings: findings,
+            history
+          })
+        );
         this.refresh();
         return;
       }
@@ -757,22 +797,32 @@ export class FindingsTreeDataProvider
         // Preserve prior snapshot findings and prior timestamp, while updating status.
         const prior = this.workspaceStates.get(wsId);
         const priorFindings =
-          prior?.findings ?? this.coordinator?.getLastKnownSnapshot(wsId)?.findings ?? [];
+          prior?.rawFindings ??
+          prior?.findings ??
+          this.coordinator?.getLastKnownSnapshot(wsId)?.findings ??
+          [];
         const priorTimestamp =
           prior?.timestamp ??
           (this.coordinator?.getLastKnownSnapshot(wsId)?.analyzedAt
             ? new Date(this.coordinator.getLastKnownSnapshot(wsId)!.analyzedAt).toISOString()
             : undefined);
+        const attemptTimestamp = outcome.result?.generatedAt
+          ? new Date(outcome.result.generatedAt).toISOString()
+          : new Date().toISOString();
         const history = prior?.history ?? this.coordinator?.getLastKnownHistory(wsId) ?? [];
 
-        this.setWorkspaceState({
-          workspaceId: wsId,
-          status: "analysis-incomplete",
-          timestamp: priorTimestamp,
-          message: "Coverage incomplete; preserving last known state",
-          findings: priorFindings,
-          history
-        });
+        this.setWorkspaceState(
+          this.applyPresentationFilter({
+            workspaceId: wsId,
+            status: "analysis-incomplete",
+            timestamp: priorTimestamp,
+            lastScanAttemptTimestamp: attemptTimestamp,
+            message: "Coverage incomplete; preserving last known state",
+            findings: priorFindings,
+            rawFindings: priorFindings,
+            history
+          })
+        );
         this.refresh();
         return;
       }
@@ -782,11 +832,14 @@ export class FindingsTreeDataProvider
         if (!wsId) return;
         const prior = this.workspaceStates.get(wsId);
         if (prior) {
-          this.setWorkspaceState({
-            ...prior,
-            status: "analysis-failed",
-            message: outcome.errorMessage
-          });
+          this.setWorkspaceState(
+            this.applyPresentationFilter({
+              ...prior,
+              status: "analysis-failed",
+              lastScanAttemptTimestamp: new Date().toISOString(),
+              message: outcome.errorMessage
+            })
+          );
           this.refresh();
         }
         return;
@@ -797,11 +850,14 @@ export class FindingsTreeDataProvider
         if (!wsId) return;
         const prior = this.workspaceStates.get(wsId);
         if (prior) {
-          this.setWorkspaceState({
-            ...prior,
-            status: "analysis-cancelled",
-            message: "Scan was cancelled"
-          });
+          this.setWorkspaceState(
+            this.applyPresentationFilter({
+              ...prior,
+              status: "analysis-cancelled",
+              lastScanAttemptTimestamp: new Date().toISOString(),
+              message: "Scan was cancelled"
+            })
+          );
           this.refresh();
         }
         return;
@@ -818,7 +874,50 @@ export class FindingsTreeDataProvider
     return {
       state: state?.status ?? "no-analysis",
       timestamp: state?.timestamp,
+      lastScanAttemptTimestamp: state?.lastScanAttemptTimestamp,
       message: state?.message
+    };
+  }
+
+  /**
+   * Handles explicit baseline snapshot reset without clearing lifecycle history.
+   */
+  public handleBaselineReset(workspaceId: WorkspaceId): void {
+    if (this.disposed) return;
+    const prior = this.workspaceStates.get(workspaceId);
+    this.setWorkspaceState({
+      workspaceId,
+      status: "no-analysis",
+      findings: [],
+      rawFindings: [],
+      history: prior?.history ?? this.coordinator?.getLastKnownHistory(workspaceId) ?? []
+    });
+    this.refresh();
+  }
+
+  /**
+   * Re-applies presentation filtering when configuration such as `includeTests` changes.
+   */
+  public refreshForConfigurationChange(): void {
+    if (this.disposed) return;
+    for (const [wsId, state] of this.workspaceStates.entries()) {
+      this.workspaceStates.set(wsId, this.applyPresentationFilter(state));
+    }
+    this.refresh();
+  }
+
+  private isIncludeTestsActive(): boolean {
+    return typeof this.coordinator?.isIncludeTestsEnabled === "function"
+      ? this.coordinator.isIncludeTestsEnabled()
+      : false;
+  }
+
+  private applyPresentationFilter(state: WorkspaceViewState): WorkspaceViewState {
+    const rawFindings = state.rawFindings ?? state.findings;
+    return {
+      ...state,
+      rawFindings,
+      findings: filterPresentedFindings(rawFindings, this.isIncludeTestsActive())
     };
   }
 
@@ -884,8 +983,10 @@ export class FindingsTreeDataProvider
       workspaceId: wsId,
       status: "analyzing",
       findings: prior?.findings ?? [],
+      rawFindings: prior?.rawFindings ?? prior?.findings ?? [],
       history: prior?.history ?? [],
       timestamp: prior?.timestamp,
+      lastScanAttemptTimestamp: prior?.lastScanAttemptTimestamp,
       message: prior?.message
     });
     this.refresh();
@@ -952,6 +1053,9 @@ function formatStatusDescription(status: TreeViewStatus): string | undefined {
     return `Analyzed: ${formatTimestamp(status.timestamp)}`;
   }
   if (status.state === "analysis-incomplete") {
+    if (status.timestamp && status.lastScanAttemptTimestamp) {
+      return `Retaining last state (${formatTimestamp(status.timestamp)}) • Attempt: ${formatTimestamp(status.lastScanAttemptTimestamp)}`;
+    }
     return status.timestamp
       ? `Retaining last state (${formatTimestamp(status.timestamp)})`
       : "Coverage incomplete";
@@ -976,8 +1080,12 @@ function formatStatusTooltip(status: TreeViewStatus): string {
       return "UNDRIFT continuous workspace analysis is actively scanning source files.";
     case "last-known":
       return `Showing last known analyzed state from ${formatTimestamp(status.timestamp)}. Source code may have changed since last analysis.`;
-    case "analysis-incomplete":
-      return `Latest analysis attempt was incomplete. Retaining last known complete analysis from ${formatTimestamp(status.timestamp)} without falsely resolving findings.`;
+    case "analysis-incomplete": {
+      const attemptLine = status.lastScanAttemptTimestamp
+        ? `\nLatest incomplete scan attempt: ${formatTimestamp(status.lastScanAttemptTimestamp)}.`
+        : "";
+      return `Latest analysis attempt was incomplete. Retaining last known complete analysis from ${formatTimestamp(status.timestamp)} without falsely resolving findings.${attemptLine}`;
+    }
     case "analysis-failed":
       return "Latest analysis attempt failed. Retaining last known complete state.";
     case "analysis-cancelled":
@@ -1046,7 +1154,8 @@ function getGroupThemeIcon(key: string): vscode.ThemeIcon {
 
 function formatFindingDescription(
   finding: DiagnosticFindingSource,
-  latestEvent?: FindingLifecycleEvent
+  latestEvent?: FindingLifecycleEvent,
+  isFromPriorSnapshot = false
 ): string {
   const parts: string[] = [finding.ruleId];
   if (finding.category) {
@@ -1054,6 +1163,9 @@ function formatFindingDescription(
   }
   if (finding.evidenceStrength) {
     parts.push(finding.evidenceStrength);
+  }
+  if (isFromPriorSnapshot) {
+    parts.push("prior snapshot");
   }
   if (latestEvent) {
     parts.push(`lifecycle: ${latestEvent.transitionKind}`);
@@ -1063,7 +1175,8 @@ function formatFindingDescription(
 
 function formatFindingTooltip(
   finding: DiagnosticFindingSource,
-  latestEvent?: FindingLifecycleEvent
+  latestEvent?: FindingLifecycleEvent,
+  isFromPriorSnapshot = false
 ): string {
   const lines: string[] = [
     `${finding.title} [${finding.ruleId}]`,
@@ -1072,6 +1185,10 @@ function formatFindingTooltip(
     `State: ${finding.state}`,
     `Evidence: ${finding.evidenceStrength ?? "direct"}`
   ];
+
+  if (isFromPriorSnapshot) {
+    lines.push("Provenance: Retained from prior complete snapshot");
+  }
 
   if (finding.summary) {
     lines.push("", finding.summary);

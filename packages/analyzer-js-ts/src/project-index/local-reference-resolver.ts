@@ -24,6 +24,7 @@ import type {
   LocalTypeAliasDeclaration,
   LocalVariableDeclaration
 } from "./local-declaration-index";
+import type { WorkspaceEnvironmentResolver } from "./workspace-environment";
 
 /**
  * Status of a local reference resolution attempt.
@@ -66,7 +67,10 @@ export type LocalReferenceResult<T = string | number | boolean | null> =
 export class LocalReferenceResolver implements SemanticResolverPort {
   readonly id = "local-reference-resolver";
 
-  constructor(readonly index: LocalDeclarationIndex) {}
+  constructor(
+    readonly index: LocalDeclarationIndex,
+    readonly workspaceEnvironment?: WorkspaceEnvironmentResolver
+  ) {}
 
   /**
    * Resolves a local constant reference to its statically knowable literal value (string, number, boolean, null).
@@ -465,6 +469,9 @@ export class LocalReferenceResolver implements SemanticResolverPort {
 /**
  * Helper function to create a LocalReferenceResolver from an existing LocalDeclarationIndex.
  */
-export function createLocalReferenceResolver(index: LocalDeclarationIndex): LocalReferenceResolver {
-  return new LocalReferenceResolver(index);
+export function createLocalReferenceResolver(
+  index: LocalDeclarationIndex,
+  workspaceEnvironment?: WorkspaceEnvironmentResolver
+): LocalReferenceResolver {
+  return new LocalReferenceResolver(index, workspaceEnvironment);
 }

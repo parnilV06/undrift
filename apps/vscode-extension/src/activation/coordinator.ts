@@ -599,6 +599,50 @@ export class AnalysisCoordinator {
   }
 
   /**
+   * Returns whether recognized test files are currently included in workspace analysis and presentation.
+   */
+  public isIncludeTestsEnabled(): boolean {
+    return this.scheduler.isIncludeTestsEnabled();
+  }
+
+  /**
+   * Backs up (when supported) and clears the persisted baseline snapshot for a workspace
+   * without deleting lifecycle history, resetting in-memory snapshot state and diagnostics.
+   */
+  public async resetBaselineSnapshot(
+    workspaceId?: WorkspaceId
+  ): Promise<{ backedUpSnapshotPath?: string }> {
+    if (this.disposed) {
+      return {};
+    }
+    const wsId = workspaceId ?? this.activeWorkspaceId;
+    if (!wsId) {
+      return {};
+    }
+
+    let backedUpSnapshotPath: string | undefined;
+    if (this.persistence) {
+      if (typeof this.persistence.resetBaselineSnapshot === "function") {
+        const res = await this.persistence.resetBaselineSnapshot(wsId);
+        backedUpSnapshotPath = res.backedUpSnapshotPath;
+      } else if (typeof this.persistence.deleteSnapshot === "function") {
+        await this.persistence.deleteSnapshot(wsId);
+      }
+      await this.persistence.clearCache();
+    }
+
+    this.lastKnownSnapshots.delete(wsId);
+    this.latestAcceptedAnalysisResults.delete(wsId);
+    this.latestAcceptedSourceDocuments.delete(wsId);
+    this.diagnosticProvider?.clearForWorkspace(wsId);
+    this.logger?.info(
+      `Reset baseline snapshot for workspace ${wsId}${backedUpSnapshotPath ? ` (backup: ${backedUpSnapshotPath})` : ""}.`
+    );
+
+    return { backedUpSnapshotPath };
+  }
+
+  /**
    * Ensures that persisted session state (snapshot and history) has been restored
    * for the specified workspace. Reuses any in-flight or completed restoration promise.
    */
@@ -962,6 +1006,11 @@ export class AnalysisCoordinator {
             workspaceRootUris: snapshot.workspaceRootUris,
             generation,
             documents: snapshot.documents,
+            configurationFiles: snapshot.configurationFiles ?? [],
+            configurationFilesIncomplete: snapshot.configurationFilesIncomplete === true,
+            ...(typeof this.config.environmentMode === "string" && this.config.environmentMode
+              ? { environmentMode: this.config.environmentMode }
+              : {}),
             config: this.config,
             mode: "workspace"
           };

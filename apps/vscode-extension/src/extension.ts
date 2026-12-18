@@ -20,7 +20,7 @@ import {
   OverviewViewProvider,
   ReportPanelManager
 } from "./views";
-import { WorkspaceManager } from "./workspace";
+import { filterPresentedFindings, WorkspaceManager } from "./workspace";
 
 export { formatIncompleteScanMessage };
 
@@ -101,7 +101,10 @@ export function activate(context: vscode.ExtensionContext): void {
   reconciler = new StateReconciler();
 
   // 9. Instantiate VS Code diagnostic provider
-  diagnosticProvider = new DriftDiagnosticProvider({ logger });
+  diagnosticProvider = new DriftDiagnosticProvider({
+    logger,
+    isIncludeTestsEnabled: () => coordinator?.isIncludeTestsEnabled() ?? false
+  });
   context.subscriptions.push(diagnosticProvider);
 
   // 9b. Read undrift.analysis configuration
@@ -113,6 +116,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const autoRun = analysisConfig?.get<boolean>("autoRun", true) ?? true;
   const debounceMs = analysisConfig?.get<number>("debounceMs", 800) ?? 800;
   const runOnStartup = analysisConfig?.get<boolean>("runOnStartup", true) ?? true;
+  const includeTests = analysisConfig?.get<boolean>("includeTests", false) ?? false;
+  const viteMode = analysisConfig?.get<string>("viteMode", "") ?? "";
 
   // 10. Instantiate AnalysisCoordinator
   coordinator = new AnalysisCoordinator({
@@ -123,9 +128,11 @@ export function activate(context: vscode.ExtensionContext): void {
     reconciler,
     diagnosticProvider,
     debounceDelayMs: debounceMs,
+    ...(viteMode.trim() ? { config: { version: 1, environmentMode: viteMode.trim() } } : {}),
     logger
   });
   coordinator.getScheduler().setAutoRun(autoRun);
+  coordinator.getScheduler().setIncludeTests(includeTests);
 
   // 10b. Instantiate FixProposalService
   fixService = new FixProposalService(coordinator);
@@ -213,7 +220,10 @@ export function activate(context: vscode.ExtensionContext): void {
       const wsId = outcome.workspaceId ?? coordinator?.getActiveWorkspaceId();
       if (wsId) {
         const snap = coordinator?.getLastKnownSnapshot(wsId);
-        const activeCount = snap?.findings.filter((f) => f.state !== "resolved").length ?? 0;
+        const includeTestsNow = coordinator?.isIncludeTestsEnabled() ?? false;
+        const activeCount = filterPresentedFindings(snap?.findings ?? [], includeTestsNow).filter(
+          (f) => f.state !== "resolved"
+        ).length;
         syncActivityBarBadge(activeCount);
       } else {
         syncActivityBarBadge(0);
@@ -256,8 +266,10 @@ export function activate(context: vscode.ExtensionContext): void {
       overviewProvider?.handleSessionRestored(restored);
       statusBar?.handleSessionRestored(restored);
 
-      const activeCount =
-        restored.snapshot?.findings.filter((f) => f.state !== "resolved").length ?? 0;
+      const activeCount = filterPresentedFindings(
+        restored.snapshot?.findings ?? [],
+        coordinator?.isIncludeTestsEnabled() ?? false
+      ).filter((f) => f.state !== "resolved").length;
       syncActivityBarBadge(activeCount);
 
       // Chunk 6.6: Continuous workspace analysis on startup
@@ -289,11 +301,36 @@ export function activate(context: vscode.ExtensionContext): void {
           const updatedConfig = ws.getConfiguration("undrift.analysis");
           const newAutoRun = updatedConfig.get<boolean>("autoRun", true);
           const newDebounce = updatedConfig.get<number>("debounceMs", 800);
+          const newIncludeTests = updatedConfig.get<boolean>("includeTests", false);
+          const includeTestsChanged =
+            e.affectsConfiguration("undrift.analysis.includeTests") ||
+            newIncludeTests !== coordinator.getScheduler().isIncludeTestsEnabled();
           coordinator.getScheduler().setAutoRun(newAutoRun);
           coordinator.getScheduler().setDebounceDelay(newDebounce);
+          coordinator.getScheduler().setIncludeTests(newIncludeTests);
           logger?.info(
-            `Updated UNDRIFT analysis configuration: autoRun=${newAutoRun}, debounceMs=${newDebounce}`
+            `Updated UNDRIFT analysis configuration: autoRun=${newAutoRun}, debounceMs=${newDebounce}, includeTests=${newIncludeTests}`
           );
+          if (includeTestsChanged) {
+            const activeWs = coordinator.getActiveWorkspaceId();
+            if (activeWs) {
+              const snap = coordinator.getLastKnownSnapshot(activeWs);
+              if (!newIncludeTests) {
+                diagnosticProvider?.evictExcludedTestDiagnostics(activeWs);
+              } else if (snap) {
+                diagnosticProvider?.publishSnapshot(activeWs, snap);
+              }
+              const visibleCount = filterPresentedFindings(
+                snap?.findings ?? [],
+                newIncludeTests
+              ).filter((f) => f.state !== "resolved").length;
+              syncActivityBarBadge(visibleCount);
+            }
+            treeProvider?.refreshForConfigurationChange();
+            overviewProvider?.refreshForConfigurationChange();
+            reportPanelManager?.refreshForConfigurationChange();
+            void coordinator.getScheduler().scheduleScan({ delayMs: 50 });
+          }
         }
       })
     );
@@ -316,8 +353,10 @@ export function activate(context: vscode.ExtensionContext): void {
   const commandDisposables = registerCommands({
     coordinator,
     reportPanelManager,
+    overviewProvider,
     treeProvider,
     statusBar,
+    syncBadge: syncActivityBarBadge,
     fixService,
     verificationCoordinator,
     logger

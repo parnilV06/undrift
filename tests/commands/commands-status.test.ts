@@ -339,7 +339,7 @@ describe("Phase 4, Chunk 4.8: Commands, Status & Lifecycle Actions", () => {
         vscodeModule: mockVsCode as unknown as typeof vscode
       });
 
-      expect(disposables).toHaveLength(8);
+      expect(disposables).toHaveLength(9);
 
       const registered = mockVsCode.commands.getRegisteredCommands();
       expect(registered.has("undrift.scanWorkspace")).toBe(true);
@@ -348,6 +348,7 @@ describe("Phase 4, Chunk 4.8: Commands, Status & Lifecycle Actions", () => {
       expect(registered.has("undrift.explainFinding")).toBe(true);
       expect(registered.has("undrift.resetHistory")).toBe(true);
       expect(registered.has("undrift.clearCache")).toBe(true);
+      expect(registered.has("undrift.resetBaseline")).toBe(true);
       expect(registered.has("undrift.openFindingLocation")).toBe(true);
       expect(registered.has("undrift.applyFix")).toBe(true);
 
@@ -358,7 +359,7 @@ describe("Phase 4, Chunk 4.8: Commands, Status & Lifecycle Actions", () => {
       expect(mockVsCode.commands.getRegisteredCommands().size).toBe(0);
     });
 
-    it("verifies package.json contributes all 8 commands and appropriate view title/item menus", () => {
+    it("verifies package.json contributes all 9 commands and appropriate view title/item menus", () => {
       const packageJsonPath = path.resolve(__dirname, "../../apps/vscode-extension/package.json");
       const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
 
@@ -371,6 +372,7 @@ describe("Phase 4, Chunk 4.8: Commands, Status & Lifecycle Actions", () => {
       expect(commandIds).toContain("undrift.explainFinding");
       expect(commandIds).toContain("undrift.resetHistory");
       expect(commandIds).toContain("undrift.clearCache");
+      expect(commandIds).toContain("undrift.resetBaseline");
       expect(commandIds).toContain("undrift.openFindingLocation");
       expect(commandIds).toContain("undrift.applyFix");
 

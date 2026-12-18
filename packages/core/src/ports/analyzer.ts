@@ -18,6 +18,16 @@ export interface ProjectIndexView {
   getDocument?(uri: DocumentUri): SourceDocument | undefined;
   /** Looks up an indexed symbol or declaration by name within document or workspace scope. */
   lookupSymbol?(name: string, fromUri?: DocumentUri): unknown;
+  /** Workspace configuration file snapshots used for environment resolution. */
+  configurationFiles?: readonly SourceDocument[];
+  /** Workspace root URIs for environment directory boundary checks. */
+  workspaceRootUris?: readonly string[];
+  /** Explicit analysis mode override, when supplied. */
+  environmentMode?: string;
+  /** Explicit process environment overrides, when supplied. */
+  environmentOverrides?: { readonly processEnv?: Readonly<Record<string, string>> };
+  /** True when configuration file acquisition was incomplete. */
+  configurationFilesIncomplete?: boolean;
   /** Allows index implementations to expose domain-specific views or metadata. */
   readonly [key: string]: unknown;
 }

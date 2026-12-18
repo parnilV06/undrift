@@ -16,13 +16,16 @@ export type {
   AnalysisCompleteness,
   AnalysisStatus,
   ParseStatus,
-  AnalysisCoverageSummary
+  AnalysisCoverageSummary,
+  WorkspaceEnvironmentProjectSummary,
+  WorkspaceEnvironmentSummary
 } from "./domain/types";
 
 export type {
   TextRange,
   Position,
   ByteRange,
+  SourceLocationRole,
   SourceSpan,
   SourceSnapshotRef,
   EvidenceStrength,
@@ -30,6 +33,8 @@ export type {
   EvidenceRef,
   ObservedValue
 } from "./domain/evidence";
+
+export { withLocationRole } from "./domain/evidence";
 
 export type {
   WarningCode,

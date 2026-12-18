@@ -8,6 +8,8 @@ import {
   DEFAULT_EXCLUDE_GLOBS,
   isPathExcluded,
   isSupportedSourceFile,
+  isWorkspaceConfigFile,
+  isTestSourceFile,
   type UriLike,
   WorkspaceManager
 } from "../workspace";
@@ -69,6 +71,11 @@ export interface AnalysisSchedulerOptions {
    * Default: true.
    */
   readonly autoRun?: boolean;
+  /**
+   * Whether recognized test files are included in continuous analysis.
+   * Default: false.
+   */
+  readonly includeTests?: boolean;
   /** Additional glob exclusion patterns beyond defaults. */
   readonly additionalExcludeGlobs?: readonly string[];
   /** Optional diagnostic logger. */
@@ -95,6 +102,7 @@ export class AnalysisScheduler {
   private readonly workspaceManager: WorkspaceManager;
   private debounceDelayMs: number;
   private autoRun: boolean;
+  private includeTests: boolean;
   private readonly excludePatterns: readonly string[];
   private readonly logger?: ExtensionLogger;
 
@@ -114,6 +122,7 @@ export class AnalysisScheduler {
     this.workspaceManager = options.workspaceManager ?? new WorkspaceManager();
     this.debounceDelayMs = options.debounceDelayMs ?? DEFAULT_DEBOUNCE_DELAY_MS;
     this.autoRun = options.autoRun ?? true;
+    this.includeTests = options.includeTests ?? false;
     this.logger = options.logger;
 
     this.excludePatterns = [...DEFAULT_EXCLUDE_GLOBS, ...(options.additionalExcludeGlobs ?? [])];
@@ -153,6 +162,20 @@ export class AnalysisScheduler {
     if (typeof delayMs === "number" && !isNaN(delayMs)) {
       this.debounceDelayMs = Math.max(100, Math.min(5000, delayMs));
     }
+  }
+
+  /**
+   * Returns whether recognized test files are included in continuous analysis.
+   */
+  public isIncludeTestsEnabled(): boolean {
+    return this.includeTests;
+  }
+
+  /**
+   * Enables or disables inclusion of recognized test files in continuous analysis.
+   */
+  public setIncludeTests(enabled: boolean): void {
+    this.includeTests = enabled;
   }
 
   /**
@@ -487,10 +510,14 @@ export class AnalysisScheduler {
    * 3. Resides within an open workspace folder
    */
   public isRelevantUri(uriStr: string): boolean {
-    if (!isSupportedSourceFile(uriStr)) {
+    const isConfigFile = isWorkspaceConfigFile(uriStr);
+    if (!isSupportedSourceFile(uriStr) && !isConfigFile) {
       return false;
     }
     if (isPathExcluded(uriStr, this.excludePatterns)) {
+      return false;
+    }
+    if (!isConfigFile && !this.includeTests && isTestSourceFile(uriStr)) {
       return false;
     }
     const roots = this.workspaceManager.getWorkspaceRoots();
@@ -564,18 +591,24 @@ export class AnalysisScheduler {
 
     if (typeof source.createFileSystemWatcher === "function") {
       try {
-        const watcher = source.createFileSystemWatcher("**/*.{js,jsx,ts,tsx,mjs,cjs}");
-        if (watcher) {
-          if (typeof watcher.onDidChange === "function") {
-            subs.push(watcher.onDidChange((uri) => this.handleExternalFileChange(uri)));
+        const watcherPatterns = [
+          "**/*.{js,jsx,ts,tsx,mjs,cjs}",
+          "**/{.env,.env.*,vite.config.*,package.json}"
+        ];
+        for (const pattern of watcherPatterns) {
+          const watcher = source.createFileSystemWatcher(pattern);
+          if (watcher) {
+            if (typeof watcher.onDidChange === "function") {
+              subs.push(watcher.onDidChange((uri) => this.handleExternalFileChange(uri)));
+            }
+            if (typeof watcher.onDidCreate === "function") {
+              subs.push(watcher.onDidCreate((uri) => this.handleExternalFileChange(uri)));
+            }
+            if (typeof watcher.onDidDelete === "function") {
+              subs.push(watcher.onDidDelete((uri) => this.handleExternalFileChange(uri)));
+            }
+            subs.push(watcher);
           }
-          if (typeof watcher.onDidCreate === "function") {
-            subs.push(watcher.onDidCreate((uri) => this.handleExternalFileChange(uri)));
-          }
-          if (typeof watcher.onDidDelete === "function") {
-            subs.push(watcher.onDidDelete((uri) => this.handleExternalFileChange(uri)));
-          }
-          subs.push(watcher);
         }
       } catch (err) {
         this.logger?.warn("Failed to register FileSystemWatcher in AnalysisScheduler", err);

@@ -453,20 +453,35 @@ export function explainFinding(input: ExplainFindingInput): FindingExplanation {
     }
 
     case "UND920": {
+      const isIncompleteScope = input.warningCode === "INCOMPLETE_SCOPE";
       const headline = "Incomplete parse or analysis scope limits coverage";
       const summary =
         input.summary ??
         input.warningMessage ??
-        "A syntax parse error or scope limitation prevented complete analysis of the file.";
+        (isIncompleteScope
+          ? "An incomplete workspace or file scope prevented full analysis."
+          : "A syntax parse issue prevented complete analysis of the file.");
       const reason =
-        input.reason ?? "The parser encountered a syntax error or the file scope was incomplete.";
+        input.reason ??
+        (isIncompleteScope
+          ? "The analyzed workspace or file scope was incomplete."
+          : "UNDRIFT could not fully parse this file. The issue may be caused by invalid syntax or syntax not supported by the bundled parser.");
       const possibleImpact =
         input.possibleImpact ??
-        "Absence of findings in this file cannot be considered proof of contract compatibility.";
-      const suggestedNextSteps = input.suggestedNextSteps ?? [
-        "Fix any syntax errors in the affected file.",
-        "Re-run workspace analysis to restore full coverage."
-      ];
+        (isIncompleteScope
+          ? "Absence of findings in this file cannot be considered proof of contract compatibility."
+          : "Analysis coverage for this file may be incomplete. Absence of findings in this file cannot be considered proof of contract compatibility.");
+      const suggestedNextSteps =
+        input.suggestedNextSteps ??
+        (isIncompleteScope
+          ? [
+              "Verify file accessibility and workspace exclusions.",
+              "Re-run workspace analysis to restore full coverage."
+            ]
+          : [
+              "Verify the file using your project's language tooling (for example, tsc).",
+              "Fix any genuine syntax errors and re-run workspace analysis to restore full coverage."
+            ]);
 
       return {
         headline,

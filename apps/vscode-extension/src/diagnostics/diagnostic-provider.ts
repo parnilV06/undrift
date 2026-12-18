@@ -13,7 +13,12 @@ import type {
 } from "@undrift/core";
 import type { CoordinatorAnalysisResult } from "../activation/coordinator";
 import type { ExtensionLogger } from "../logging/output-channel";
-import type { WorkspaceSnapshotFailure } from "../workspace";
+import { resolveLocationRole } from "../views/location-role";
+import {
+  filterPresentedFindings,
+  isTestSourceFile,
+  type WorkspaceSnapshotFailure
+} from "../workspace";
 
 /**
  * Diagnostic source label displayed in VS Code problems panel and hover.
@@ -109,8 +114,10 @@ export interface DriftDiagnosticProviderOptions {
   collection?: DiagnosticCollectionLike | vscode.DiagnosticCollection;
   /** Injected vscode module reference for testing environments. */
   vscodeModule?: typeof vscode;
-  /** Optional diagnostic logger. */
+  /** Optional logger. */
   logger?: ExtensionLogger;
+  /** Optional predicate returning whether recognized test files are currently included. */
+  isIncludeTestsEnabled?: () => boolean;
 }
 
 /**
@@ -141,16 +148,27 @@ export type DiagnosticFindingSource = Finding | PersistedFindingRecord;
  */
 export function formatDiagnosticMessage(finding: DiagnosticFindingSource): string {
   const customMessage = (finding as { message?: string }).message;
+  const sourceScope = (finding as { sourceScope?: "production" | "test" }).sourceScope;
+  let base: string;
   if (customMessage && typeof customMessage === "string" && customMessage.trim().length > 0) {
-    return customMessage.trim();
+    base = customMessage.trim();
+  } else if (
+    finding.summary &&
+    typeof finding.summary === "string" &&
+    finding.summary.trim().length > 0
+  ) {
+    base = finding.summary.trim();
+  } else if (
+    finding.title &&
+    typeof finding.title === "string" &&
+    finding.title.trim().length > 0
+  ) {
+    base = finding.title.trim();
+  } else {
+    base = "UNDRIFT contract drift detected.";
   }
-  if (finding.summary && typeof finding.summary === "string" && finding.summary.trim().length > 0) {
-    return finding.summary.trim();
-  }
-  if (finding.title && typeof finding.title === "string" && finding.title.trim().length > 0) {
-    return finding.title.trim();
-  }
-  return "UNDRIFT contract drift detected.";
+
+  return sourceScope === "test" && !base.startsWith("[Test]") ? `[Test] ${base}` : base;
 }
 
 /**
@@ -221,6 +239,7 @@ export class DriftDiagnosticProvider {
   public readonly collection: DiagnosticCollectionLike | vscode.DiagnosticCollection;
   private readonly vscodeModule?: typeof vscode;
   private readonly logger?: ExtensionLogger;
+  private readonly isIncludeTestsEnabledCallback?: () => boolean;
 
   /** Tracked document URIs per workspace identity for safe scope-bounded cleanup. */
   private readonly workspaceTrackedUris = new Map<WorkspaceId, Set<string>>();
@@ -230,7 +249,12 @@ export class DriftDiagnosticProvider {
   constructor(options?: DriftDiagnosticProviderOptions) {
     this.vscodeModule = options?.vscodeModule;
     this.logger = options?.logger;
+    this.isIncludeTestsEnabledCallback = options?.isIncludeTestsEnabled;
     this.collection = options?.collection ?? this.resolveDefaultCollection();
+  }
+
+  private shouldIncludeTests(): boolean {
+    return this.isIncludeTestsEnabledCallback ? this.isIncludeTestsEnabledCallback() : true;
   }
 
   private resolveDefaultCollection(): DiagnosticCollectionLike | vscode.DiagnosticCollection {
@@ -313,6 +337,26 @@ export class DriftDiagnosticProvider {
   }
 
   /**
+   * Evicts diagnostics for recognized test files when `undrift.analysis.includeTests` is disabled,
+   * preserving non-test diagnostics and persisted snapshot state.
+   */
+  public evictExcludedTestDiagnostics(workspaceId: WorkspaceId): void {
+    if (this.disposed || this.shouldIncludeTests()) return;
+    const trackedUris = this.workspaceTrackedUris.get(workspaceId);
+    if (!trackedUris) return;
+
+    for (const uriStr of Array.from(trackedUris)) {
+      if (isTestSourceFile(uriStr)) {
+        const uri = parseDocumentUri(uriStr);
+        if (uri) {
+          this.collection.delete(uri);
+        }
+        trackedUris.delete(uriStr);
+      }
+    }
+  }
+
+  /**
    * Replaces all diagnostics for a workspace scope after a complete, accepted analysis.
    * Clears diagnostics for findings no longer present.
    */
@@ -320,7 +364,8 @@ export class DriftDiagnosticProvider {
     workspaceId: WorkspaceId,
     findings: readonly DiagnosticFindingSource[]
   ): void {
-    const diagnosticsByUri = this.groupFindingsByUri(findings);
+    const visibleFindings = filterPresentedFindings(findings, this.shouldIncludeTests());
+    const diagnosticsByUri = this.groupFindingsByUri(visibleFindings);
     const previousUris = this.workspaceTrackedUris.get(workspaceId) ?? new Set<string>();
     const currentUris = new Set<string>();
 
@@ -354,8 +399,23 @@ export class DriftDiagnosticProvider {
     findings: readonly DiagnosticFindingSource[],
     _failures: readonly WorkspaceSnapshotFailure[]
   ): void {
-    const newDiagnosticsByUri = this.groupFindingsByUri(findings);
+    const includeTests = this.shouldIncludeTests();
+    const visibleFindings = filterPresentedFindings(findings, includeTests);
+    const newDiagnosticsByUri = this.groupFindingsByUri(visibleFindings);
     const trackedUris = this.workspaceTrackedUris.get(workspaceId) ?? new Set<string>();
+
+    // When test files are excluded, remove any stale diagnostics on test-file URIs
+    if (!includeTests) {
+      for (const uriStr of Array.from(trackedUris)) {
+        if (isTestSourceFile(uriStr)) {
+          const uri = parseDocumentUri(uriStr);
+          if (uri) {
+            this.collection.delete(uri);
+          }
+          trackedUris.delete(uriStr);
+        }
+      }
+    }
 
     // Update diagnostics for files that produced active findings in this incomplete scan
     for (const [uriStr, { uri, diagnostics }] of newDiagnosticsByUri.entries()) {
@@ -363,7 +423,7 @@ export class DriftDiagnosticProvider {
       trackedUris.add(uriStr);
     }
 
-    // Preserves previously tracked URIs without deleting:
+    // Preserves previously tracked non-test URIs without deleting:
     // Absence from an incomplete result must never be interpreted as resolution!
     this.workspaceTrackedUris.set(workspaceId, trackedUris);
   }
@@ -437,7 +497,14 @@ export class DriftDiagnosticProvider {
         const relatedRange = sourceSpanToVsCodeRange(relatedSpan);
 
         if (relatedUri && relatedRange) {
-          const relatedMessage = `Related contract location: ${finding.title || finding.ruleId}`;
+          const roleInfo = resolveLocationRole(
+            relatedSpan,
+            i,
+            finding.sourceLocations.length,
+            finding.ruleId
+          );
+          const prefix = roleInfo.key === "location" ? "Related contract location" : roleInfo.label;
+          const relatedMessage = `${prefix}: ${finding.title || finding.ruleId}`;
           const location = new vs.Location(relatedUri, relatedRange);
           relatedInfoList.push(new vs.DiagnosticRelatedInformation(location, relatedMessage));
         }

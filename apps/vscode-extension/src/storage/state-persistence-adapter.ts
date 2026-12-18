@@ -631,6 +631,56 @@ export class WorkspaceStatePersistenceAdapter implements StatePersistencePort {
   }
 
   /**
+   * Backs up the existing complete snapshot (when present) and deletes the active snapshot.json
+   * baseline without mutating lifecycle history.
+   */
+  async resetBaselineSnapshot(
+    workspaceId: WorkspaceId
+  ): Promise<{ backedUpSnapshotPath?: string }> {
+    const storageRoot = this.resolveStorageUri();
+
+    return await this.withLock(workspaceId, async () => {
+      const wsDir = this.getWorkspaceDir(storageRoot, workspaceId);
+      const snapshotUri = this.getSnapshotUri(storageRoot, workspaceId);
+      let backedUpSnapshotPath: string | undefined;
+
+      try {
+        const existingBytes = await this.fs.readFile(snapshotUri);
+        const backupName = `snapshot.backup-${this.now()}.json`;
+        const backupUri = joinStorageUri(wsDir, backupName);
+        await this.fs.createDirectory(wsDir);
+        await this.fs.writeFile(backupUri, existingBytes);
+        backedUpSnapshotPath = backupUri.fsPath ?? backupUri.toString();
+      } catch (err) {
+        if (!isFileNotFound(err)) {
+          this.logger.warn(
+            `Could not back up baseline snapshot for workspace ${workspaceId} prior to reset`,
+            err
+          );
+        }
+      }
+
+      try {
+        await this.fs.delete(snapshotUri, { recursive: false });
+      } catch (err) {
+        if (!isFileNotFound(err)) {
+          throw new StorageIOError(
+            `Failed resetting baseline snapshot for workspace ${workspaceId}: ${err instanceof Error ? err.message : String(err)}`,
+            err
+          );
+        }
+      }
+
+      const entry = this.memoryCache.get(workspaceId);
+      if (entry) {
+        entry.snapshot = undefined;
+      }
+
+      return { backedUpSnapshotPath };
+    });
+  }
+
+  /**
    * Deletes the snapshot record for a workspace (e.g. during failed initial commit rollback).
    */
   async deleteSnapshot(workspaceId: WorkspaceId): Promise<void> {

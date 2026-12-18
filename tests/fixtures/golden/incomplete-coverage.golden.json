@@ -201,7 +201,7 @@
       "state": "active",
       "title": "Parse error limits analysis coverage",
       "summary": "Syntax error: unexpected token: 'import express from \"express\";'",
-      "explanation": "**Incomplete parse or analysis scope limits coverage**: Syntax error: unexpected token: 'import express from \"express\";'\n\n- Observed: Syntax error: unexpected token: 'import express from \"express\";'\n\nReason: The parser encountered a syntax error or the file scope was incomplete.\n\nImpact: Absence of findings in this file cannot be considered proof of contract compatibility.\n\nSuggested next steps:\n  * Fix any syntax errors in the affected file.\n  * Re-run workspace analysis to restore full coverage.",
+      "explanation": "**Incomplete parse or analysis scope limits coverage**: Syntax error: unexpected token: 'import express from \"express\";'\n\n- Observed: Syntax error: unexpected token: 'import express from \"express\";'\n\nReason: UNDRIFT could not fully parse this file. The issue may be caused by invalid syntax or syntax not supported by the bundled parser.\n\nImpact: Analysis coverage for this file may be incomplete. Absence of findings in this file cannot be considered proof of contract compatibility.\n\nSuggested next steps:\n  * Verify the file using your project's language tooling (for example, tsc).\n  * Fix any genuine syntax errors and re-run workspace analysis to restore full coverage.",
       "evidenceStrength": "direct",
       "observationIds": [],
       "sourceLocations": [
@@ -256,8 +256,8 @@
         "headline": "Incomplete parse or analysis scope limits coverage",
         "summary": "Syntax error: unexpected token: 'import express from \"express\";'",
         "observedDescription": "Syntax error: unexpected token: 'import express from \"express\";'",
-        "reason": "The parser encountered a syntax error or the file scope was incomplete.",
-        "possibleImpact": "Absence of findings in this file cannot be considered proof of contract compatibility.",
+        "reason": "UNDRIFT could not fully parse this file. The issue may be caused by invalid syntax or syntax not supported by the bundled parser.",
+        "possibleImpact": "Analysis coverage for this file may be incomplete. Absence of findings in this file cannot be considered proof of contract compatibility.",
         "evidenceStrength": "direct",
         "sourceLocations": [
           {
@@ -307,8 +307,8 @@
           }
         ],
         "suggestedNextSteps": [
-          "Fix any syntax errors in the affected file.",
-          "Re-run workspace analysis to restore full coverage."
+          "Verify the file using your project's language tooling (for example, tsc).",
+          "Fix any genuine syntax errors and re-run workspace analysis to restore full coverage."
         ]
       }
     }

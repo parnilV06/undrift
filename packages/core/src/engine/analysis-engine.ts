@@ -6,7 +6,12 @@ import type { SourceSpan } from "../domain/evidence";
 import type { AnalysisWarning, Finding } from "../domain/finding";
 import type { ApiObservation, RouteSegment, TypeShape } from "../domain/observation";
 import type { ContractRelationship } from "../domain/relationship";
-import type { AnalysisCoverageSummary, DocumentUri, SourceDocument } from "../domain/types";
+import type {
+  AnalysisCoverageSummary,
+  DocumentUri,
+  SourceDocument,
+  WorkspaceEnvironmentSummary
+} from "../domain/types";
 import { ContractMatcher } from "../matching/contract-matcher";
 import { normalizeHttpMethod } from "../normalization/method-normalizer";
 import { normalizeRoute } from "../normalization/route-normalizer";
@@ -23,16 +28,58 @@ import type {
 import type { ParsedDocument, ParserPort } from "../ports/parser";
 import { RuleEngine } from "../rules/rule-engine";
 
-function inferDocumentScope(uri: DocumentUri): "consumer" | "provider" | "unknown" {
-  const lower = uri.toLowerCase().replace(/\\/g, "/");
+const PROVIDER_SOURCE_PATTERNS: readonly RegExp[] = [
+  /(?:from|require\s*\()\s*["']express["']/,
+  /\bexpress\s*\(/,
+  /\b(?:express\.)?Router\s*\(/,
+  /(?:from|require\s*\()\s*["']next\/server["']/,
+  /\b(?:NextApiRequest|NextApiResponse|NextRequest|NextResponse)\b/,
+  /\bexport\s+(?:async\s+)?function\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/
+];
+
+const CONSUMER_SOURCE_PATTERNS: readonly RegExp[] = [
+  /(?:from|require\s*\()\s*["']axios["']/,
+  /\baxios\.(?:create|get|post|put|patch|delete|request)\s*\(/,
+  /\bfetch\s*\(/,
+  /(?:from|require\s*\()\s*["']react(?:-dom)?["']/
+];
+
+/**
+ * Classifies a source document as `"provider"`, `"consumer"`, or `"unknown"` using
+ * source-code API/framework evidence first, falling back to unambiguous directory
+ * hints only when source evidence is absent or non-conflicting.
+ */
+function inferDocumentScope(doc: Pick<SourceDocument, "uri" | "text" | "languageId">): "consumer" | "provider" | "unknown" {
+  const text = doc.text ?? "";
+  const lower = doc.uri.toLowerCase().replace(/\\/g, "/");
+
+  const hasProviderSource = PROVIDER_SOURCE_PATTERNS.some((pattern) => pattern.test(text));
+  const hasConsumerSource =
+    CONSUMER_SOURCE_PATTERNS.some((pattern) => pattern.test(text)) ||
+    lower.endsWith(".jsx") ||
+    lower.endsWith(".tsx") ||
+    doc.languageId === "javascriptreact" ||
+    doc.languageId === "typescriptreact";
+
+  if (hasProviderSource && !hasConsumerSource) {
+    return "provider";
+  }
+  if (hasConsumerSource && !hasProviderSource) {
+    return "consumer";
+  }
+  if (hasProviderSource && hasConsumerSource) {
+    return "unknown";
+  }
+
+  // Subordinate directory fallback only when source text carries neither consumer nor provider signals.
+  // Intentionally omits ambiguous directory names like `/src/api/` and `/services/`.
   if (
     lower.includes("/backend/") ||
     lower.includes("/server/") ||
     lower.includes("/controllers/") ||
     lower.includes("/routes/") ||
     lower.includes("/pages/api/") ||
-    lower.includes("/app/api/") ||
-    lower.includes("express")
+    lower.includes("/app/api/")
   ) {
     return "provider";
   }
@@ -116,7 +163,16 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
     const projectIndex: ProjectIndexView = {
       getDocument: (uri: DocumentUri) => docMap.get(uri),
       getParsedDocument: (uri: DocumentUri) => parsedDocMap.get(uri),
-      getAllParsedDocuments: () => parsedEntries
+      getAllParsedDocuments: () => parsedEntries,
+      configurationFiles: request.configurationFiles ?? [],
+      workspaceRootUris: request.workspaceRootUris ?? [],
+      environmentMode:
+        request.environmentMode ??
+        (typeof request.config?.environmentMode === "string"
+          ? request.config.environmentMode
+          : undefined),
+      environmentOverrides: request.environmentOverrides,
+      configurationFilesIncomplete: request.configurationFilesIncomplete === true
     };
 
     // 4. Phase 1: Per-document parsing and diagnostic collection
@@ -141,7 +197,7 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
         parsedDoc = await parser.parse({ document: doc }, signal);
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
-        const docScope = inferDocumentScope(doc.uri);
+        const docScope = inferDocumentScope(doc);
         allWarnings.push({
           code: "PARSE_ERROR",
           message: `Failed to parse document ${doc.uri}: ${message}`,
@@ -165,10 +221,12 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
       if (parsedDoc) {
         // Process parser diagnostics and syntax issues
         if (Array.isArray(parsedDoc.issues)) {
+          const docScope = inferDocumentScope(doc);
           for (const issue of parsedDoc.issues) {
-            const docScope = inferDocumentScope(doc.uri);
+            const warningCode =
+              issue.issueKind === "unsupported-syntax" ? "UNSUPPORTED_PATTERN" : "PARSE_ERROR";
             allWarnings.push({
-              code: "PARSE_ERROR",
+              code: warningCode,
               message: issue.message,
               source: issue.source ?? this.createFallbackSpan(doc.uri),
               scope: docScope === "unknown" ? "workspace" : docScope,
@@ -192,9 +250,11 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
 
         if (!docParseFailed) {
           filesParsedCount++;
-          parsedDocMap.set(doc.uri, parsedDoc);
-          parsedEntries.push({ document: doc, parsed: parsedDoc });
         }
+        // Preserve recoverable ASTs for downstream extraction & cross-file resolution even when
+        // localized syntax issues exist; completeness & error flags remain accurately incomplete.
+        parsedDocMap.set(doc.uri, parsedDoc);
+        parsedEntries.push({ document: doc, parsed: parsedDoc });
       }
     }
 
@@ -226,7 +286,14 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
             const output = await analyzer.analyze(analyzerInput, signal);
             if (output) {
               if (Array.isArray(output.observations)) {
-                extractedObservations.push(...output.observations);
+                for (const obs of output.observations) {
+                  if (doc.isTestFile === true) {
+                    obs.sourceScope = "test";
+                  } else if (doc.isTestFile === false) {
+                    obs.sourceScope = "production";
+                  }
+                  extractedObservations.push(obs);
+                }
               }
               if (Array.isArray(output.warnings)) {
                 for (const w of output.warnings) {
@@ -275,7 +342,7 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
             }
           } catch (err: unknown) {
             const message = err instanceof Error ? err.message : String(err);
-            const docScope = inferDocumentScope(doc.uri);
+            const docScope = inferDocumentScope(doc);
             allWarnings.push({
               code: "ANALYZER_FAILURE",
               message: `Analyzer '${analyzer.id}' failed on document ${doc.uri}: ${message}`,
@@ -447,6 +514,24 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
         backendScanComplete,
         consumerScanComplete
       });
+
+      // Tag findings originating from test files so they remain distinguishable from production contracts
+      const testObsIds = new Set(
+        normalizedObservations.filter((o) => o.sourceScope === "test").map((o) => o.id)
+      );
+      const testDocUris = new Set(documents.filter((d) => d.isTestFile === true).map((d) => d.uri));
+      const hasTaggedDocs = documents.some((d) => d.isTestFile !== undefined);
+      if (testObsIds.size > 0 || testDocUris.size > 0 || hasTaggedDocs) {
+        for (const f of findings) {
+          const involvesTestObs = f.observationIds?.some((id) => testObsIds.has(id));
+          const involvesTestLoc = f.sourceLocations?.some((loc) => testDocUris.has(loc.uri));
+          if (involvesTestObs || involvesTestLoc) {
+            f.sourceScope = "test";
+          } else if (hasTaggedDocs) {
+            f.sourceScope = "production";
+          }
+        }
+      }
     }
 
     // 10. Assemble statistics strictly adhering to LLD.md Section 4.13
@@ -466,6 +551,10 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
       durationMs: Math.max(0, Date.now() - startTime)
     };
 
+    const environmentStatus = projectIndex.workspaceEnvironmentStatus as
+      | WorkspaceEnvironmentSummary
+      | undefined;
+
     // Return strictly documented AnalysisResult without undocumented fields
     return {
       workspaceId: request.workspaceId,
@@ -476,7 +565,8 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
       relationships,
       findings,
       warnings: allWarnings,
-      statistics
+      statistics,
+      ...(environmentStatus ? { environmentStatus } : {})
     };
   }
 
@@ -496,6 +586,40 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
   /**
    * Normalizes an individual ApiObservation using completed Chunk 3.1 & 3.2 normalizers.
    */
+  private normalizeObservedRoute(
+    routeObs: ApiObservation["endpoint"]["path"] | undefined
+  ): ApiObservation["endpoint"]["path"] | undefined {
+    if (!routeObs || routeObs.state !== "known") {
+      return routeObs;
+    }
+
+    const rawPath: unknown = routeObs.value;
+    const pathString =
+      typeof rawPath === "string"
+        ? rawPath
+        : rawPath && typeof rawPath === "object" && "rawPath" in rawPath
+          ? (rawPath as { rawPath: unknown }).rawPath
+          : undefined;
+
+    if (typeof pathString !== "string") {
+      return routeObs;
+    }
+
+    const normalizedRoute = normalizeRoute(pathString);
+    const rawQueryHandling =
+      rawPath && typeof rawPath === "object" && "queryHandling" in rawPath
+        ? (rawPath as { queryHandling: unknown }).queryHandling
+        : undefined;
+
+    return {
+      ...routeObs,
+      value:
+        rawQueryHandling === "unknown" && !pathString.includes("?")
+          ? { ...normalizedRoute, queryHandling: "unknown" }
+          : normalizedRoute
+    };
+  }
+
   private normalizeObservation(obs: ApiObservation): ApiObservation {
     let normMethodObs = obs.endpoint?.method;
     if (obs.endpoint?.method && obs.endpoint.method.state === "known") {
@@ -508,23 +632,9 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
       }
     }
 
-    let normPathObs = obs.endpoint?.path;
-    if (obs.endpoint?.path && obs.endpoint.path.state === "known") {
-      const rawPath: unknown = obs.endpoint.path.value;
-      const pathString =
-        typeof rawPath === "string"
-          ? rawPath
-          : rawPath && typeof rawPath === "object" && "rawPath" in rawPath
-            ? (rawPath as { rawPath: unknown }).rawPath
-            : undefined;
-
-      if (typeof pathString === "string") {
-        normPathObs = {
-          ...obs.endpoint.path,
-          value: normalizeRoute(pathString)
-        };
-      }
-    }
+    const normPathObs = this.normalizeObservedRoute(obs.endpoint?.path) ?? obs.endpoint?.path;
+    const normRelativePathObs = this.normalizeObservedRoute(obs.endpoint?.relativePath);
+    const normFallbackCandidateObs = this.normalizeObservedRoute(obs.endpoint?.fallbackCandidate);
 
     const normRequest = obs.endpoint?.request
       ? normalizeRequestShape(obs.endpoint.request)
@@ -540,6 +650,8 @@ export class AnalysisEngine implements AnalysisEnginePort, AnalysisPipeline {
         ...obs.endpoint,
         method: normMethodObs,
         path: normPathObs,
+        ...(normRelativePathObs ? { relativePath: normRelativePathObs } : {}),
+        ...(normFallbackCandidateObs ? { fallbackCandidate: normFallbackCandidateObs } : {}),
         request: normRequest ?? obs.endpoint.request,
         responses: normResponses ?? obs.endpoint.responses
       }

@@ -92,36 +92,48 @@ describe("Phase 6.3 Task 3.1: Restore Dynamic Resource Route Handling", () => {
 
     const result = await engine.analyze(request);
 
-    // Verify consumer observations:
+    // Verify consumer observations preserve resolved helper paths alongside empty env-fallback uncertainty:
     const consumerObs = result.observations.filter((o) => o.role === "consumer");
     expect(consumerObs).toHaveLength(2);
 
     const registerObs = consumerObs.find(
-      (o) => o.endpoint.path.value?.rawPath === "/api/users/register"
+      (o) => o.endpoint.relativePath?.value?.rawPath === "/api/users/register"
     );
     expect(registerObs).toBeDefined();
     expect(registerObs?.endpoint.method.value).toBe("POST");
-    expect(registerObs?.endpoint.path.state).toBe("known");
+    expect(registerObs?.endpoint.path.state).toBe("dynamic");
+    expect(registerObs?.endpoint.baseUrlState).toBe("inferred");
+    expect(registerObs?.endpoint.fallbackCandidate?.value?.rawPath).toBe("/api/users/register");
 
-    const loginObs = consumerObs.find((o) => o.endpoint.path.value?.rawPath === "/api/users/login");
+    const loginObs = consumerObs.find(
+      (o) => o.endpoint.relativePath?.value?.rawPath === "/api/users/login"
+    );
     expect(loginObs).toBeDefined();
     expect(loginObs?.endpoint.method.value).toBe("POST");
-    expect(loginObs?.endpoint.path.state).toBe("known");
+    expect(loginObs?.endpoint.path.state).toBe("dynamic");
+    expect(loginObs?.endpoint.baseUrlState).toBe("inferred");
+    expect(loginObs?.endpoint.fallbackCandidate?.value?.rawPath).toBe("/api/users/login");
 
     // Must NOT have fabricated /api/users/:path
     const fabricatedObs = consumerObs.find(
-      (o) => o.endpoint.path.value?.rawPath === "/api/users/:path"
+      (o) =>
+        o.endpoint.path.value?.rawPath === "/api/users/:path" ||
+        o.endpoint.relativePath?.value?.rawPath === "/api/users/:path"
     );
     expect(fabricatedObs).toBeUndefined();
 
-    // Verify zero missing-provider findings (UND100) and zero unconsumed-provider findings (UND110)
+    // Unverified empty runtime fallback suppresses UND100/UND110 and flags incomplete consumer scope
     expect(result.findings.filter((f) => f.ruleId === "UND100")).toHaveLength(0);
     expect(result.findings.filter((f) => f.ruleId === "UND110")).toHaveLength(0);
-
-    // Verify both matched cleanly
-    const exactMatches = result.relationships.filter((r) => r.matchKind === "exact");
-    expect(exactMatches).toHaveLength(2);
-    expect(result.complete).toBe(true);
+    expect(result.complete).toBe(false);
+    expect(
+      result.warnings.some(
+        (w) =>
+          w.code === "DYNAMIC_ROUTE" &&
+          w.affectsCompleteness === true &&
+          w.reasonCode === "env-fallback"
+      )
+    ).toBe(true);
   });
 
   // Test B — Nested React callback with dynamic resource ID

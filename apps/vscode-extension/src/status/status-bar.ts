@@ -9,6 +9,7 @@ import type {
   RestoredSessionState
 } from "../activation/coordinator";
 import type { ExtensionLogger } from "../logging/output-channel";
+import { filterPresentedFindings } from "../workspace";
 
 export type StatusBarState =
   | "analyzing"
@@ -84,7 +85,13 @@ export class DriftStatusBar implements vscode.Disposable {
       this.activeWorkspaceId = wsId;
       const snap = coordinator.getLastKnownSnapshot(wsId);
       if (snap) {
-        const count = snap.findings.filter((f) => f.state !== "resolved").length;
+        const includeTests =
+          typeof coordinator.isIncludeTestsEnabled === "function"
+            ? coordinator.isIncludeTestsEnabled()
+            : false;
+        const count = filterPresentedFindings(snap.findings, includeTests).filter(
+          (f) => f.state !== "resolved"
+        ).length;
         this.setLastKnown(count);
       } else {
         this.setNoAnalysis();
@@ -187,8 +194,14 @@ export class DriftStatusBar implements vscode.Disposable {
         return;
 
       case "success": {
-        const findings = outcome.result?.findings ?? [];
-        const activeCount = findings.filter((f) => f.state !== "resolved").length;
+        const rawFindings = outcome.result?.findings ?? [];
+        const includeTests =
+          typeof this.coordinator?.isIncludeTestsEnabled === "function"
+            ? this.coordinator.isIncludeTestsEnabled()
+            : false;
+        const activeCount = filterPresentedFindings(rawFindings, includeTests).filter(
+          (f) => f.state !== "resolved"
+        ).length;
         if (activeCount === 0) {
           this.setClean();
         } else {
@@ -223,7 +236,13 @@ export class DriftStatusBar implements vscode.Disposable {
           if (wsId && typeof this.coordinator?.getLastKnownSnapshot === "function") {
             const snap = this.coordinator.getLastKnownSnapshot(wsId);
             if (snap) {
-              const count = snap.findings.filter((f) => f.state !== "resolved").length;
+              const includeTests =
+                typeof this.coordinator?.isIncludeTestsEnabled === "function"
+                  ? this.coordinator.isIncludeTestsEnabled()
+                  : false;
+              const count = filterPresentedFindings(snap.findings, includeTests).filter(
+                (f) => f.state !== "resolved"
+              ).length;
               this.setLastKnown(count);
             } else {
               this.setNoAnalysis();
@@ -250,7 +269,13 @@ export class DriftStatusBar implements vscode.Disposable {
     this.activeWorkspaceId = restored.workspaceId;
 
     if (restored.snapshot) {
-      const activeCount = restored.snapshot.findings.filter((f) => f.state !== "resolved").length;
+      const includeTests =
+        typeof this.coordinator?.isIncludeTestsEnabled === "function"
+          ? this.coordinator.isIncludeTestsEnabled()
+          : false;
+      const activeCount = filterPresentedFindings(restored.snapshot.findings, includeTests).filter(
+        (f) => f.state !== "resolved"
+      ).length;
       this.setLastKnown(activeCount);
     } else {
       this.setNoAnalysis();
